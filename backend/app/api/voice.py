@@ -1,120 +1,201 @@
-import httpx
-import os
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from ..core.config import settings
+from typing import Optional, Union
+import time
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..core.catalog import CATALOG, LLM_MODELS, TTS_MODELS, VOICES
+from ..db import get_db
+from ..models.agent import Agent
+from ..models.user import User
+from ..sarvam_client import (
+    SarvamAPIError,
+    chat_completion,
+    speech_to_text,
+    text_to_speech,
+)
+from ..schemas.voice import ChatRequest, ChatResponse, STTResponse, TTSRequest, TTSResponse
+from ..services.rag import build_context
+from ..services.retrieval import retrieve
+from .deps import get_current_user
 
 router = APIRouter()
 
-def get_tts_key() -> str:
-    """Returns the best available Sarvam TTS API key.
-    Prefers SARVAM_TTS_KEY (general API key from app.sarvam.ai).
-    Falls back to SARVAM_API_KEY if TTS key not set.
-    """
-    return os.getenv("SARVAM_TTS_KEY") or os.getenv("SARVAM_API_KEY") or settings.SARVAM_API_KEY
+DEFAULT_PROMPT = (
+    "You are a helpful, concise voice assistant for an enterprise customer. "
+    "Speak naturally in short sentences, confirm details before acting, and escalate when unsure."
+)
 
-class TTSRequest(BaseModel):
-    text: str
-    language_code: str = "hi-IN"
-    speaker: str = "priya"
-    pace: float = 1.0
+VALID_LLM = {m["id"] for m in LLM_MODELS}
+VALID_TTS = {m["id"] for m in TTS_MODELS}
+VALID_VOICES = {v["id"] for v in VOICES}
 
-class ChatRequest(BaseModel):
-    agent_id: str
-    message: str
-    language: str = "hi-IN"
 
-@router.post("/tts")
-async def generate_sarvam_tts(req: TTSRequest):
-    """Generates live speech audio using Sarvam AI Bulbul:v3 API.
-    Returns null audio_base64 gracefully if TTS API key is not authorized,
-    so the frontend can fall back to browser SpeechSynthesis.
-    """
-    tts_key = get_tts_key()
-    if not tts_key:
-        return {"audio_base64": None, "status": "no_key", "fallback": "browser_tts"}
+def resolve_llm(agent: Optional[Agent]) -> Optional[str]:
+    """Ignore retired/invalid model ids stored on old agents and use the platform default."""
+    if agent and agent.llm_model in VALID_LLM:
+        return agent.llm_model
+    return None
 
-    headers = {
-        "API-Subscription-Key": tts_key,
-        "Content-Type": "application/json"
-    }
 
-    payload = {
-        "inputs": [req.text],
-        "target_language_code": req.language_code,
-        "speaker": req.speaker,
-        "pitch": 0,
-        "pace": req.pace,
-        "loudness": 1.5,
-        "speech_sample_rate": 8000,
-        "enable_preprocessing": True,
-        "model": "bulbul:v3"
-    }
+def resolve_tts(agent: Optional[Agent]) -> tuple[Optional[str], str]:
+    model = agent.tts_model if agent and agent.tts_model in VALID_TTS else None
+    voice = agent.voice if agent and agent.voice in VALID_VOICES else "priya"
+    return model, voice
+
+
+def _as_int(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    raw = str(value)
+    if raw.startswith("agent_"):
+        raw = raw.split("_", 1)[1]
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+@router.get("/models")
+async def list_models(_: User = Depends(get_current_user)) -> dict:
+    return CATALOG
+
+
+@router.post("/tts", response_model=TTSResponse)
+async def generate_tts(req: TTSRequest, _: User = Depends(get_current_user)) -> TTSResponse:
+    try:
+        data = await text_to_speech(
+            text=req.text,
+            language_code=req.language_code,
+            speaker=req.speaker,
+            pace=req.pace,
+            model=req.model,
+        )
+    except SarvamAPIError as exc:
+        return TTSResponse(status=f"error_{exc.status_code}", detail=exc.message)
+    audios = data.get("audios") or []
+    return TTSResponse(
+        audio_base64=audios[0] if audios else None,
+        status="success" if audios else "empty",
+        request_id=data.get("request_id"),
+    )
+
+
+@router.post("/stt", response_model=STTResponse)
+async def transcribe(
+    file: UploadFile = File(...),
+    language_code: str = Form("unknown"),
+    mode: str = Form("transcribe"),
+    model: str = Form(""),
+    _: User = Depends(get_current_user),
+) -> STTResponse:
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="No audio was received.")
+    try:
+        result = await speech_to_text(
+            data,
+            filename=file.filename or "audio.wav",
+            content_type=file.content_type or "audio/wav",
+            language_code=language_code,
+            mode=mode,
+            model=model or None,
+        )
+    except SarvamAPIError as exc:
+        raise HTTPException(status_code=502, detail=exc.message)
+    return STTResponse(
+        transcript=result.get("transcript", ""),
+        language_code=result.get("language_code"),
+        request_id=result.get("request_id"),
+    )
+
+
+@router.post("/chat", response_model=ChatResponse)
+async def playground_chat(
+    req: ChatRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ChatResponse:
+    started = time.perf_counter()
+
+    agent: Optional[Agent] = None
+    pk = _as_int(req.agent_id)
+    if pk is not None:
+        candidate = await db.get(Agent, pk)
+        if candidate and (user.role == "admin" or candidate.client_id == user.client_id):
+            agent = candidate
+
+    language = req.language or (agent.language if agent else "hi-IN")
+    llm_model = resolve_llm(agent)
+    tts_model, speaker = resolve_tts(agent)
+
+    system_parts: list[str] = []
+    system_parts.append(agent.system_prompt if agent and agent.system_prompt else DEFAULT_PROMPT)
+    if agent and agent.personality:
+        system_parts.append(f"Personality: {agent.personality}")
+    if agent and agent.end_call_rules:
+        system_parts.append(f"End-of-call rules: {agent.end_call_rules}")
+    if agent and agent.fallback_message:
+        system_parts.append(f"If you cannot understand the caller, say something like: {agent.fallback_message}")
+    system_parts.append(
+        "Your reply will be spoken aloud. Keep it short, avoid markdown, lists and emoji, "
+        "and use the caller's language when possible."
+    )
+
+    sources: list[str] = []
+    kb_ids = [int(k) for k in (agent.knowledge_base_ids or [])] if agent else []
+    if kb_ids:
+        results = await retrieve(db, kb_ids, req.message, top_k=5)
+        if results:
+            system_parts.append("Use the following knowledge when it is relevant:\n\n" + build_context(results))
+            sources = sorted({str(r.get("documentName", "")) for r in results if r.get("documentName")})
+
+    messages: list[dict] = [{"role": "system", "content": "\n\n".join(system_parts)}]
+    for turn in req.history[-12:]:
+        if turn.role in ("user", "assistant") and turn.content.strip():
+            messages.append({"role": turn.role, "content": turn.content})
+    messages.append({"role": "user", "content": req.message})
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post("https://api.sarvam.ai/text-to-speech", json=payload, headers=headers)
-            if resp.status_code == 200:
-                data = resp.json()
-                audios = data.get("audios", [])
-                if audios:
-                    return {"audio_base64": audios[0], "status": "success"}
-            # Non-200: return graceful fallback instead of raising 403/401
-            return {"audio_base64": None, "status": f"sarvam_error_{resp.status_code}", "fallback": "browser_tts"}
-    except httpx.HTTPError as e:
-        return {"audio_base64": None, "status": "network_error", "fallback": "browser_tts", "detail": str(e)}
+        completion = await chat_completion(
+            messages,
+            model=llm_model,
+            temperature=agent.temperature if agent else 0.4,
+            max_tokens=600,
+        )
+    except SarvamAPIError as exc:
+        raise HTTPException(status_code=502, detail=f"Sarvam chat failed: {exc.message}")
 
-@router.post("/chat")
-async def playground_chat(req: ChatRequest):
-    """Simulates agent reasoning and generates native Sarvam voice response"""
-    q = req.message.lower()
-    
-    # Contextual reasoning
-    if "loan" in q or "emi" in q or "ha" in q or "yes" in q:
-        reply = "नमस्ते! पुष्टि करने के लिए धन्यवाद। आपका 4,500 रुपये का ईएमआई बाकी है। क्या मैं आपके रजिस्टर्ड मोबाइल पर अभी पेमेंट लिंक भेज दूँ?"
-        speaker = "priya"
-        lang = "hi-IN"
-    elif "tamil" in req.language.lower() or "வணக்கம்" in q:
-        reply = "வணக்கம்! உங்கள் விவரங்கள் பதிவு செய்யப்பட்டுள்ளன. எங்கள் குழு விரைவில் உங்களை தொடர்பு கொள்ளும்."
-        speaker = "gokul"
-        lang = "ta-IN"
-    else:
-        reply = f"Thank you for contacting us. I have verified your account details with caller ID {req.agent_id}. How else can I assist you today?"
-        speaker = "priya"
-        lang = "en-IN"
+    try:
+        reply = str(completion["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError):
+        raise HTTPException(status_code=502, detail="Sarvam returned an unexpected chat response.")
+    if not reply:
+        reply = agent.fallback_message if agent and agent.fallback_message else "I'm sorry, could you repeat that?"
 
-    # Call Sarvam TTS
-    tts_payload = {
-        "inputs": [reply],
-        "target_language_code": lang,
-        "speaker": speaker,
-        "pitch": 0,
-        "pace": 1.0,
-        "loudness": 1.5,
-        "speech_sample_rate": 8000,
-        "enable_preprocessing": True,
-        "model": "bulbul:v3"
-    }
-
-    tts_key = get_tts_key()
-    headers = {
-        "API-Subscription-Key": tts_key,
-        "Content-Type": "application/json"
-    }
-
-    audio_base64 = None
-    if tts_key:
+    audio: Optional[str] = None
+    tts_status = "skipped"
+    if req.with_audio:
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post("https://api.sarvam.ai/text-to-speech", json=tts_payload, headers=headers)
-                if resp.status_code == 200:
-                    audio_base64 = resp.json().get("audios", [None])[0]
-        except Exception:
-            pass
+            tts = await text_to_speech(
+                reply,
+                language_code=language,
+                speaker=speaker,
+                pace=agent.speed if agent else 1.0,
+                model=tts_model,
+            )
+            audios = tts.get("audios") or []
+            audio = audios[0] if audios else None
+            tts_status = "success" if audio else "empty"
+        except SarvamAPIError as exc:
+            tts_status = f"error: {exc.message[:140]}"
 
-    return {
-        "reply": reply,
-        "speaker": speaker,
-        "language": lang,
-        "audio_base64": audio_base64
-    }
+    return ChatResponse(
+        reply=reply,
+        language=language,
+        speaker=speaker,
+        audio_base64=audio,
+        tts_status=tts_status,
+        sources=sources,
+        latency_ms=int((time.perf_counter() - started) * 1000),
+    )

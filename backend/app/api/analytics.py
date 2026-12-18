@@ -1,172 +1,190 @@
+import base64
+import hashlib
+import hmac
+import time
+
 import httpx
-import os
-from fastapi import APIRouter, HTTPException, Query
-from typing import Optional
-from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+
 from ..core.config import settings
+from ..models.user import User
+from .deps import get_current_user
 
 router = APIRouter()
 
-IST = timezone(timedelta(hours=5, minutes=30))
+RECORDING_TTL_SECONDS = 3600
 
 
-def get_analytics_base_url():
-    org_id = os.getenv("SARVAM_ORG_ID", settings.SARVAM_ORG_ID)
-    workspace_id = os.getenv("SARVAM_WORKSPACE_ID", settings.SARVAM_WORKSPACE_ID)
-    app_id = os.getenv("SARVAM_DEFAULT_APP_ID", settings.SARVAM_DEFAULT_APP_ID)
-    return f"https://apps.sarvam.ai/api/analytics/v1/{org_id}/{workspace_id}/{app_id}"
+def make_recording_token(interaction_id: str, ttl: int = RECORDING_TTL_SECONDS) -> str:
+    expires = int(time.time()) + ttl
+    payload = f"{interaction_id}:{expires}"
+    signature = hmac.new(settings.SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(f"{payload}:{signature}".encode()).decode()
 
 
-def get_api_key():
-    return os.getenv("SARVAM_API_KEY", settings.SARVAM_API_KEY)
+def verify_recording_token(token: str) -> str:
+    try:
+        raw = base64.urlsafe_b64decode(token.encode()).decode()
+        interaction_id, expires, signature = raw.rsplit(":", 2)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=403, detail="Invalid recording token")
+    if int(expires) < time.time():
+        raise HTTPException(status_code=403, detail="Recording link expired")
+    expected = hmac.new(settings.SECRET_KEY.encode(), f"{interaction_id}:{expires}".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=403, detail="Invalid recording token")
+    return interaction_id
 
 
-def analytics_headers():
-    return {
-        "X-API-Key": get_api_key(),
-        "Content-Type": "application/json"
-    }
+def _base_url() -> str:
+    return (
+        f"{settings.SARVAM_APPS_BASE}/api/analytics/v1/{settings.SARVAM_ORG_ID}"
+        f"/{settings.SARVAM_WORKSPACE_ID}/{settings.SARVAM_DEFAULT_APP_ID}"
+    )
+
+
+def _headers() -> dict:
+    return {"X-API-Key": settings.SARVAM_API_KEY}
 
 
 @router.get("/call-logs")
 async def get_call_logs(
-    hours: int = Query(default=24, description="Fetch logs from last N hours"),
-    limit: int = Query(default=50, le=200),
-    include_transcript: bool = Query(default=True)
+    hours: int = Query(default=24, ge=1, le=720),
+    limit: int = Query(default=50, ge=1, le=200),
+    include_transcript: bool = Query(default=True),
+    _: User = Depends(get_current_user),
 ):
-    """
-    Fetches live call logs from Sarvam Analytics API.
-    Returns interaction list with status, duration, transcript.
-    """
-    base_url = get_analytics_base_url()
-    now = datetime.now(IST)
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = datetime.now(ist)
     start = now - timedelta(hours=hours)
-
-    # Format as ISO 8601 with timezone
-    start_str = start.strftime("%Y-%m-%dT%H:%M:%S+05:30")
-    end_str = now.strftime("%Y-%m-%dT%H:%M:%S+05:30")
-
     params = {
-        "start_datetime": start_str,
-        "end_datetime": end_str,
+        "start_datetime": start.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+        "end_datetime": now.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
         "limit": limit,
-        "include_transcript": str(include_transcript).lower()
+        "include_transcript": str(include_transcript).lower(),
+        "sort_by": "start_datetime",
+        "sort_order": "desc",
     }
-
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                f"{base_url}/interactions",
-                headers=analytics_headers(),
-                params=params
-            )
-            if resp.status_code == 200:
-                return resp.json()
-            raise HTTPException(
-                status_code=resp.status_code,
-                detail={"error": "Sarvam Analytics API error", "response": resp.text}
-            )
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(f"{_base_url()}/interactions", headers=_headers(), params=params)
+        if resp.status_code == 200:
+            return resp.json()
+        raise HTTPException(status_code=resp.status_code, detail={"error": "Sarvam analytics error", "response": resp.text[:400]})
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Analytics fetch error: {str(e)}")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Analytics fetch error: {exc}")
+
+
+@router.get("/call-attempts")
+async def get_call_attempts(
+    hours: int = Query(default=24, ge=1, le=720),
+    limit: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(get_current_user),
+):
+    """Attempts are recorded before post-call processing finishes, so they surface new calls sooner."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = datetime.now(ist)
+    start = now - timedelta(hours=hours)
+    params = {
+        "start_datetime": start.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+        "end_datetime": now.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+        "limit": limit,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(f"{_base_url()}/attempts", headers=_headers(), params=params)
+        if resp.status_code == 200:
+            return resp.json()
+        raise HTTPException(status_code=resp.status_code, detail={"error": "Sarvam attempts error", "response": resp.text[:400]})
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Attempts fetch error: {exc}")
 
 
 @router.get("/call-logs/{interaction_id:path}/transcript")
-async def get_call_transcript(interaction_id: str):
-    """Fetch the full conversation transcript for a specific call."""
-    base_url = get_analytics_base_url()
-    # interaction_id format: YYYYMMDD/uuid — needs URL encoding of /
-    encoded_id = interaction_id.replace("/", "%2F")
+async def get_call_transcript(interaction_id: str, _: User = Depends(get_current_user)):
+    encoded = interaction_id.replace("/", "%2F")
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(
-                f"{base_url}/transcripts/{encoded_id}",
-                headers=analytics_headers()
-            )
-            if resp.status_code == 200:
-                return resp.json()
-            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.get(f"{_base_url()}/transcripts/{encoded}", headers=_headers())
+        if resp.status_code == 200:
+            return resp.json()
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:400])
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
-from fastapi.responses import StreamingResponse
+@router.get("/call-logs/{interaction_id:path}/recording")
+async def get_call_recording_info(interaction_id: str, _: User = Depends(get_current_user)):
+    token = make_recording_token(interaction_id)
+    return {
+        "interaction_id": interaction_id,
+        "proxy_stream_url": f"/api/analytics/call-logs/{interaction_id}/stream-recording?token={token}",
+        "expires_in": RECORDING_TTL_SECONDS,
+    }
+
 
 @router.api_route("/call-logs/{interaction_id:path}/stream-recording", methods=["GET", "HEAD"])
-async def stream_call_recording(interaction_id: str):
-    """
-    Proxy-stream call recording from Sarvam API so browser <audio> tag
-    can play it without needing client-side API keys.
-    """
-    base_url = get_analytics_base_url()
-    encoded_id = interaction_id.replace("/", "%2F")
-    url = f"{base_url}/recordings/{encoded_id}"
+async def stream_call_recording(interaction_id: str, request: Request, token: str = Query(default="")):
+    if not token:
+        raise HTTPException(status_code=401, detail="A recording token is required")
+    token_id = verify_recording_token(token)
+    if token_id != interaction_id:
+        raise HTTPException(status_code=403, detail="Recording token does not match this call")
 
-    client = httpx.AsyncClient(timeout=30.0)
+    encoded = interaction_id.replace("/", "%2F")
+    url = f"{_base_url()}/recordings/{encoded}"
+    headers = _headers()
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+
+    client = httpx.AsyncClient(timeout=60)
     try:
-        req = client.build_request("GET", url, headers={"X-API-Key": get_api_key()})
-        resp = await client.send(req, stream=True)
-        if resp.status_code != 200:
-            await resp.aclose()
+        upstream_req = client.build_request("GET", url, headers=headers)
+        upstream = await client.send(upstream_req, stream=True)
+        if upstream.status_code not in (200, 206):
+            detail = (await upstream.aread())[:300]
+            await upstream.aclose()
             await client.aclose()
-            raise HTTPException(status_code=resp.status_code, detail="Recording not available")
+            raise HTTPException(status_code=upstream.status_code, detail=detail.decode("utf-8", "replace"))
+
+        passthrough: dict[str, str] = {"Accept-Ranges": upstream.headers.get("accept-ranges", "bytes")}
+        for header in ("content-range", "content-length"):
+            if upstream.headers.get(header):
+                passthrough[header] = upstream.headers[header]
+
+        if request.method == "HEAD":
+            await upstream.aclose()
+            await client.aclose()
+            return StreamingResponse(iter(()), status_code=upstream.status_code, headers=passthrough, media_type="audio/wav")
 
         async def audio_stream():
             try:
-                async for chunk in resp.aiter_bytes():
+                async for chunk in upstream.aiter_bytes():
                     yield chunk
             finally:
-                await resp.aclose()
+                await upstream.aclose()
                 await client.aclose()
 
         return StreamingResponse(
             audio_stream(),
-            media_type=resp.headers.get("content-type", "audio/wav"),
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Disposition": f'inline; filename="call_{encoded_id}.wav"'
-            }
+            status_code=upstream.status_code,
+            media_type=upstream.headers.get("content-type", "audio/wav"),
+            headers=passthrough,
         )
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception as exc:  # noqa: BLE001
         await client.aclose()
-        raise HTTPException(status_code=502, detail=f"Failed to stream recording: {str(e)}")
-
-
-@router.get("/call-logs/{interaction_id:path}/recording")
-async def get_call_recording_url(interaction_id: str):
-    """Returns proxy and direct recording URLs for playback in the dashboard."""
-    base_url = get_analytics_base_url()
-    encoded_id = interaction_id.replace("/", "%2F")
-    return {
-        "interaction_id": interaction_id,
-        "proxy_stream_url": f"/api/analytics/call-logs/{interaction_id}/stream-recording",
-        "sarvam_direct_url": f"{base_url}/recordings/{encoded_id}",
-    }
-
-
-@router.get("/call-status/{attempt_id}")
-async def get_outbound_call_status(attempt_id: str):
-    """Check live status of a dispatched outbound call by attempt_id."""
-    org_id = os.getenv("SARVAM_ORG_ID", settings.SARVAM_ORG_ID)
-    workspace_id = os.getenv("SARVAM_WORKSPACE_ID", settings.SARVAM_WORKSPACE_ID)
-
-    status_url = (
-        f"https://apps.sarvam.ai/api/outbounds/v1/orgs/{org_id}"
-        f"/workspaces/{workspace_id}/outbounds/{attempt_id}"
-    )
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(status_url, headers={
-                "X-API-Key": get_api_key(),
-                "Content-Type": "application/json"
-            })
-            if resp.status_code == 200:
-                return resp.json()
-            return {"attempt_id": attempt_id, "status": "unknown", "code": resp.status_code}
-    except Exception as e:
-        return {"attempt_id": attempt_id, "status": "error", "detail": str(e)}
+        raise HTTPException(status_code=502, detail=f"Failed to stream recording: {exc}")

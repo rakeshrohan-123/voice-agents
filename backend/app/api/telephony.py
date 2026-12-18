@@ -1,173 +1,221 @@
-import httpx
-import os
-import time
-from fastapi import APIRouter, HTTPException
+import re
+from typing import Any, Dict, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from typing import Optional, Dict
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..core.catalog import LANGUAGE_NAMES
 from ..core.config import settings
+from ..db import get_db
+from ..models.agent import Agent
+from ..models.phone_number import PhoneNumber
+from ..models.user import User
+from ..sarvam_client import SarvamAPIError, create_outbound_call, get_outbound_status
+from .deps import get_current_user
 
 router = APIRouter()
 
 
+def normalize_number(number: str) -> str:
+    cleaned = re.sub(r"[^\d+]", "", number or "")
+    if cleaned.startswith("+"):
+        return cleaned
+    if cleaned.startswith("91") and len(cleaned) > 10:
+        return "+" + cleaned
+    return "+91" + cleaned
+
+
 class OutboundCallRequest(BaseModel):
     to_number: str
-    from_number: str = "+918064264461"
-    agent_id: str = "agent_1"
-    agent_name: Optional[str] = "Loan Recovery & EMI Collector (Hindi)"
-    language_code: Optional[str] = "hi-IN"
+    from_number: Optional[str] = None
+    agent_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    language_code: Optional[str] = None
     greeting: Optional[str] = None
     customer_name: Optional[str] = None
-    custom_context: Optional[Dict] = None
+    custom_context: Optional[Dict[str, Any]] = None
 
 
-def get_sarvam_creds():
-    return {
-        "api_key": os.getenv("SARVAM_API_KEY", settings.SARVAM_API_KEY),
-        "org_id": os.getenv("SARVAM_ORG_ID", settings.SARVAM_ORG_ID),
-        "workspace_id": os.getenv("SARVAM_WORKSPACE_ID", settings.SARVAM_WORKSPACE_ID),
-        "app_id": os.getenv("SARVAM_DEFAULT_APP_ID", ""),
-        "connection_id": os.getenv("SARVAM_CONNECTION_ID", ""),
-    }
+def _parse_agent_pk(value: Optional[str]) -> Optional[int]:
+    if not value:
+        return None
+    raw = str(value)
+    if raw.startswith("agent_"):
+        raw = raw.split("_", 1)[1]
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def compose_instruction(agent: Agent) -> str:
+    """Build the instruction passed to the Sarvam app through its variable bridge."""
+    parts: list[str] = []
+    if agent.system_prompt:
+        parts.append(agent.system_prompt.strip())
+    if agent.personality:
+        parts.append(f"Personality: {agent.personality.strip()}")
+    if agent.end_call_rules:
+        parts.append(f"End-of-call rules: {agent.end_call_rules.strip()}")
+    if agent.fallback_message:
+        parts.append(f'If you cannot understand the caller, say: "{agent.fallback_message.strip()}"')
+    language = LANGUAGE_NAMES.get(agent.language or "")
+    if language:
+        parts.append(f"Speak {language} unless the caller switches language.")
+    parts.append("This is a live phone call: keep replies short, natural and conversational.")
+    return "\n\n".join(parts)
+
+
+@router.get("/numbers")
+async def list_numbers(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    rows = (
+        await db.execute(select(PhoneNumber).where(PhoneNumber.client_id == user.client_id).order_by(PhoneNumber.id))
+    ).scalars().all()
+
+    numbers = [
+        {
+            "id": str(p.id),
+            "number": p.number,
+            "provider": "Sarvam Vobiz",
+            "connectionType": "Configured DID",
+            "region": "India",
+            "assignedAgentId": None,
+            "inbound": True,
+            "outbound": True,
+            "status": "active" if p.is_active else "pending",
+            "createdAt": p.created_at.isoformat() if p.created_at else "",
+        }
+        for p in rows
+    ]
+
+    if not numbers and settings.SARVAM_AGENT_PHONE_NUMBER:
+        numbers.append(
+            {
+                "id": "env_default",
+                "number": settings.SARVAM_AGENT_PHONE_NUMBER,
+                "provider": "Sarvam Vobiz",
+                "connectionType": "Sarvam Native DID (environment)",
+                "region": "Bangalore",
+                "assignedAgentId": None,
+                "inbound": True,
+                "outbound": True,
+                "status": "active",
+                "createdAt": "",
+            }
+        )
+    return numbers
 
 
 @router.post("/outbound-call")
-async def trigger_outbound_call(req: OutboundCallRequest):
-    """
-    Triggers a REAL outbound phone call via Sarvam Samvaad API.
-    The phone at `to_number` will ring from `+918064264461` (Sarvam Vobiz).
-    The voice agent runs on our platform; Sarvam handles telephony carrier routing.
-
-    Required env vars:
-        SARVAM_API_KEY       - Samvaad workspace API key (sk_samvaad_...)
-        SARVAM_ORG_ID        - Sarvam organization ID
-        SARVAM_WORKSPACE_ID  - Sarvam workspace ID
-        SARVAM_DEFAULT_APP_ID  - App ID from Samvaad dashboard
-        SARVAM_CONNECTION_ID   - Connection ID from Samvaad dashboard
-    """
+async def trigger_outbound_call(
+    req: OutboundCallRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     if not req.to_number:
-        raise HTTPException(status_code=400, detail="Target phone number (to_number) is required")
+        raise HTTPException(status_code=400, detail="Target phone number is required.")
 
-    # Normalize phone number to E.164
-    to_num = req.to_number.strip().replace(" ", "").replace("-", "")
-    if not to_num.startswith("+"):
-        to_num = "+91" + to_num if not to_num.startswith("91") else "+" + to_num
+    org = settings.SARVAM_ORG_ID
+    workspace = settings.SARVAM_WORKSPACE_ID
+    connection_id = settings.SARVAM_CONNECTION_ID
+    if not settings.SARVAM_API_KEY:
+        raise HTTPException(status_code=500, detail="SARVAM_API_KEY is not configured.")
+    if not org or not workspace or org == "demo_org" or workspace == "demo_workspace":
+        raise HTTPException(status_code=500, detail="Sarvam organization/workspace IDs are not configured.")
+    if not connection_id:
+        raise HTTPException(status_code=500, detail="SARVAM_CONNECTION_ID is not configured.")
 
-    from_num = req.from_number.strip().replace(" ", "").replace("-", "")
+    to_number = normalize_number(req.to_number)
+    from_number = normalize_number(req.from_number or settings.SARVAM_AGENT_PHONE_NUMBER)
 
-    creds = get_sarvam_creds()
+    agent: Optional[Agent] = None
+    pk = _parse_agent_pk(req.agent_id)
+    if pk is not None:
+        candidate = await db.get(Agent, pk)
+        if candidate and (user.role == "admin" or candidate.client_id == user.client_id):
+            agent = candidate
 
-    if not creds["api_key"]:
-        raise HTTPException(status_code=500, detail="SARVAM_API_KEY not configured")
-    if not creds["org_id"] or creds["org_id"] == "demo_org":
-        raise HTTPException(status_code=500, detail="SARVAM_ORG_ID not configured")
-    if not creds["workspace_id"] or creds["workspace_id"] == "demo_workspace":
-        raise HTTPException(status_code=500, detail="SARVAM_WORKSPACE_ID not configured")
-    if not creds["app_id"]:
-        raise HTTPException(status_code=500, detail="SARVAM_DEFAULT_APP_ID not configured. Add it to .env from your Samvaad dashboard.")
-    if not creds["connection_id"]:
-        raise HTTPException(status_code=500, detail="SARVAM_CONNECTION_ID not configured. Add it to .env from your Samvaad dashboard.")
+    app_id = (agent.sarvam_app_id if agent and agent.sarvam_app_id else "") or settings.SARVAM_DEFAULT_APP_ID
+    if not app_id:
+        raise HTTPException(
+            status_code=500,
+            detail="No Sarvam app is configured. Set SARVAM_DEFAULT_APP_ID or add a Sarvam App ID to the agent.",
+        )
 
-    # Build the Sarvam outbound call API URL
-    outbound_url = (
-        f"https://apps.sarvam.ai/api/outbounds/v1/orgs/{creds['org_id']}"
-        f"/workspaces/{creds['workspace_id']}/outbounds"
-    )
+    overrides: Dict[str, Any] = {}
+    if agent:
+        if agent.welcome_message:
+            overrides["initial_bot_message"] = agent.welcome_message
+        language_name = LANGUAGE_NAMES.get(agent.language or "")
+        if language_name:
+            overrides["initial_language_name"] = language_name
+    if req.greeting:
+        overrides["initial_bot_message"] = req.greeting
+    if req.language_code and req.language_code in LANGUAGE_NAMES and not overrides.get("initial_language_name"):
+        overrides["initial_language_name"] = LANGUAGE_NAMES[req.language_code]
 
-    # Sarvam Samvaad outbound call payload
-    sarvam_payload = {
-        "app_config": {
-            "app_id": creds["app_id"],
-            "app_version": 1,
-            "connection_config": {
-                "connection_id": creds["connection_id"],
-                "agent_phone_number": from_num
-            }
+    variables: Dict[str, Any] = {}
+    if agent:
+        # Only variables that exist on the Sarvam app are accepted by the API.
+        variables.update({str(k): v for k, v in (agent.sarvam_variables or {}).items()})
+    if req.customer_name and "customer_name" in variables:
+        variables["customer_name"] = req.customer_name
+    if req.custom_context:
+        variables.update({k: v for k, v in req.custom_context.items() if v is not None})
+    if agent and agent.sarvam_instruction_variable:
+        instruction = compose_instruction(agent)
+        if instruction:
+            # Overrides any manual mapping for the same key.
+            variables[agent.sarvam_instruction_variable] = instruction
+
+    try:
+        data = await create_outbound_call(
+            to_number=to_number,
+            from_number=from_number,
+            app_id=app_id,
+            app_overrides=overrides,
+            agent_variables=variables or None,
+        )
+    except SarvamAPIError as exc:
+        details = None
+        if isinstance(exc.payload, dict):
+            err = exc.payload.get("error") or {}
+            if isinstance(err, dict):
+                data = err.get("data") or {}
+                if isinstance(data, dict):
+                    details = data.get("details")
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 500 else 502,
+            detail={
+                "error": "Sarvam outbound call failed",
+                "message": details or exc.message,
+                "sarvam_response": exc.payload,
+            },
+        )
+
+    attempt_id = data.get("attempt_id") or data.get("outbound_id") or data.get("id") or ""
+    return {
+        "status": "ringing",
+        "session_id": attempt_id,
+        "mode": "real_telephony",
+        "to_number": to_number,
+        "from_number": from_number,
+        "agent": {
+            "id": str(agent.id) if agent else req.agent_id,
+            "name": agent.name if agent else req.agent_name,
+            "language": agent.language if agent else req.language_code,
+            "app_id": app_id,
         },
-        "user_config": {
-            "user_phone_number": to_num
-        }
+        "sarvam_response": data,
+        "message": f"Call dispatched. {to_number} should ring from {from_number}.",
     }
 
-    sarvam_headers = {
-        "X-API-Key": creds["api_key"],
-        "Content-Type": "application/json"
-    }
 
+@router.get("/call-status/{attempt_id}")
+async def call_status(attempt_id: str, _: User = Depends(get_current_user)):
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(outbound_url, json=sarvam_payload, headers=sarvam_headers)
-
-            response_data = {}
-            try:
-                response_data = resp.json()
-            except Exception:
-                response_data = {"raw": resp.text}
-
-            if resp.status_code not in (200, 201, 202):
-                raise HTTPException(
-                    status_code=resp.status_code,
-                    detail={
-                        "error": "Sarvam outbound call API failed",
-                        "sarvam_status": resp.status_code,
-                        "sarvam_response": response_data,
-                        "hint": "Check your SARVAM_DEFAULT_APP_ID and SARVAM_CONNECTION_ID in .env"
-                    }
-                )
-
-            # Call successfully dispatched — phone will ring!
-            session_id = response_data.get("outbound_id") or response_data.get("id") or f"call_{int(time.time())}_{to_num[-4:]}"
-
-            return {
-                "status": "ringing",
-                "session_id": session_id,
-                "mode": "real_telephony",
-                "to_number": to_num,
-                "from_number": from_num,
-                "agent": {
-                    "id": req.agent_id,
-                    "name": req.agent_name,
-                    "language": req.language_code or "hi-IN",
-                    "app_id": creds["app_id"],
-                },
-                "sarvam_response": response_data,
-                "telephony": {
-                    "carrier": "Sarvam Vobiz Telecom",
-                    "trunk_status": "Outbound Dispatched",
-                    "cli": from_num,
-                    "target": to_num
-                },
-                "message": f"📞 Real call dispatched! {to_num} should ring momentarily from {from_num}."
-            }
-
-    except httpx.TimeoutException:
-        raise HTTPException(status_code=504, detail="Sarvam API timed out. Check your network and try again.")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Outbound call dispatch error: {str(e)}")
-
-
-@router.get("/call-status/{session_id}")
-async def get_call_status(session_id: str):
-    """Check the live status of a dispatched outbound call."""
-    creds = get_sarvam_creds()
-    if not creds["api_key"] or not creds["org_id"] or not creds["workspace_id"]:
-        raise HTTPException(status_code=500, detail="Sarvam credentials not configured")
-
-    status_url = (
-        f"https://apps.sarvam.ai/api/outbounds/v1/orgs/{creds['org_id']}"
-        f"/workspaces/{creds['workspace_id']}/outbounds/{session_id}"
-    )
-    headers = {
-        "X-API-Key": creds["api_key"],
-        "Content-Type": "application/json"
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(status_url, headers=headers)
-            if resp.status_code == 200:
-                return resp.json()
-            return {"session_id": session_id, "status": "unknown", "sarvam_status": resp.status_code}
-    except Exception as e:
-        return {"session_id": session_id, "status": "error", "detail": str(e)}
+        return await get_outbound_status(attempt_id)
+    except SarvamAPIError as exc:
+        return {"attempt_id": attempt_id, "status": "unknown", "sarvam_status": exc.status_code, "detail": exc.message}
