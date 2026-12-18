@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     # Comma-separated emails promoted to platform administrator on signup.
     ADMIN_EMAILS: str = Field(default="")
 
+    # Voice runtime (Pipecat service)
+    VOICE_RUNTIME_TOKEN: str = Field(default="dev-runtime-token")
+
     # Sarvam
     SARVAM_API_KEY: str = Field(default="")
     SARVAM_TTS_KEY: str = Field(default="")
