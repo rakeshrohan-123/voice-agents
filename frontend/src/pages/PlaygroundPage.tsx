@@ -1,423 +1,678 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { useAuth } from '../context/AuthContext';
-import { 
-  Sparkles, 
-  Mic, 
-  MicOff, 
-  PhoneOff, 
-  PhoneCall, 
-  Bot, 
-  Zap, 
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bot,
+  Clock3,
+  Languages,
+  Loader2,
+  Mic,
+  MicOff,
+  PhoneCall,
+  PhoneOff,
   RotateCcw,
   Send,
-  Volume2
+  Sparkles,
+  Volume2,
+  Zap,
 } from 'lucide-react';
 import api from '../services/api';
+import { useAgents } from '../context/AgentsContext';
+import { PageHeader } from '../components/ui/PageHeader';
+import { Button } from '../components/ui/Button';
+import { Badge } from '../components/ui/Badge';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card';
+import { Select } from '../components/ui/Form';
+import { EmptyState } from '../components/ui/EmptyState';
+import { languageName } from '../lib/constants';
+import { apiErrorMessage, cn, formatTime } from '../lib/utils';
 
 interface ChatMessage {
   id: string;
-  sender: 'agent' | 'user';
+  sender: 'agent' | 'user' | 'system';
   text: string;
-  time: string;
-  isAudioPlaying?: boolean;
+  at: string;
+  audioBase64?: string | null;
+  latencyMs?: number;
+  sources?: string[];
 }
 
+interface ErrorEntry {
+  id: string;
+  at: string;
+  message: string;
+}
+
+const MAX_RECORDING_SECONDS = 30;
+
 export const PlaygroundPage: React.FC = () => {
-  const { user, consumeCall } = useAuth();
-  const [selectedAgent, setSelectedAgent] = useState('agent_1');
-  const [isCallActive, setIsCallActive] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const [inputText, setInputText] = useState('');
+  const { agents, loading: agentsLoading } = useAgents();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialId = searchParams.get('agent') || agents[0]?.id || '';
+  const [agentId, setAgentId] = useState(initialId);
+
+  const agent = useMemo(() => agents.find((a) => a.id === agentId) ?? agents[0], [agents, agentId]);
+
+  const [active, setActive] = useState(false);
+  const [sending, setSending] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [sarvamAudioActive, setSarvamAudioActive] = useState(false);
-  const chatBottomRef = useRef<HTMLDivElement>(null);
-  const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [input, setInput] = useState('');
+  const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [handsFree, setHandsFree] = useState(true);
+  const [speaking, setSpeaking] = useState(false);
+  const [latency, setLatency] = useState<{ stt?: number; reply?: number; tts?: number }>({});
+  const [errors, setErrors] = useState<ErrorEntry[]>([]);
 
-  const agents = [
-    { id: 'agent_1', name: 'Loan Recovery Agent', lang: 'hi-IN', voice: 'priya', greeting: 'नमस्ते! मैं एचडीएफसी बैंक रिकवरी टीम से बात कर रहा हूँ। क्या मेरी बात श्री राजेश जी से हो रही है?' },
-    { id: 'agent_2', name: 'COD Order Verification', lang: 'en-IN', voice: 'priya', greeting: 'Hello! I am calling from the logistics team to confirm your Cash on Delivery order address.' },
-    { id: 'agent_3', name: 'Tamil Real-Estate Bot', lang: 'ta-IN', voice: 'gokul', greeting: 'வணக்கம்! சென்னை OMR புதிய வில்லா புராஜெக்ட் பற்றி விசாரிக்க ஆசைப்பட்டீர்களா?' },
-  ];
-
-  const currentAgent = agents.find(a => a.id === selectedAgent) || agents[0];
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const vadRef = useRef<{ ctx: AudioContext; raf: number } | null>(null);
+  const handsFreeRef = useRef(true);
+  const activeRef = useRef(false);
+  const turnBusyRef = useRef(false);
+  const discardRef = useRef(false);
+  const nextTurnTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    chatBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSpeaking]);
+    handsFreeRef.current = handsFree;
+  }, [handsFree]);
+  useEffect(() => {
+    activeRef.current = active;
+  }, [active]);
 
-  const playBase64Audio = (base64Audio: string, fallbackText: string) => {
-    if (currentAudioRef.current) {
-      currentAudioRef.current.pause();
-      currentAudioRef.current = null;
+  const logError = (message: string) =>
+    setErrors((prev) => [{ id: Math.random().toString(36).slice(2), at: new Date().toISOString(), message }, ...prev].slice(0, 20));
+
+  const pushMessage = (msg: Omit<ChatMessage, 'id' | 'at'>) =>
+    setMessages((prev) => [...prev, { ...msg, id: Math.random().toString(36).slice(2), at: new Date().toISOString() }]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages]);
+
+  useEffect(() => {
+    if (agent && searchParams.get('agent') !== agent.id) {
+      setSearchParams({ agent: agent.id }, { replace: true });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent?.id]);
 
-    if (base64Audio) {
-      try {
-        const audioSrc = `data:audio/wav;base64,${base64Audio}`;
-        const audio = new Audio(audioSrc);
-        currentAudioRef.current = audio;
-        setIsSpeaking(true);
-        setSarvamAudioActive(true);
-
-        audio.onended = () => {
-          setIsSpeaking(false);
-          setSarvamAudioActive(false);
-        };
-        audio.onerror = () => {
-          speakFallback(fallbackText);
-        };
-        audio.play().catch(() => {
-          speakFallback(fallbackText);
-        });
-        return;
-      } catch (err) {
-        console.error('Audio play error, falling back to speech synthesis', err);
+  useEffect(
+    () => () => {
+      audioRef.current?.pause();
+      window.speechSynthesis?.cancel();
+      if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+      if (vadRef.current) {
+        cancelAnimationFrame(vadRef.current.raf);
+        void vadRef.current.ctx.close();
+        vadRef.current = null;
       }
-    }
-    speakFallback(fallbackText);
-  };
+      if (nextTurnTimer.current) clearTimeout(nextTurnTimer.current);
+    },
+    [],
+  );
 
-  const speakFallback = (text: string) => {
-    setIsSpeaking(true);
-    setSarvamAudioActive(false);
+  useEffect(() => {
+    if (!listening) return;
+    const timer = setInterval(() => {
+      // Display only – the VAD loop enforces the actual 30s cap.
+      setRecordSeconds((s) => Math.min(MAX_RECORDING_SECONDS, s + 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [listening]);
+
+  const speakFallback = (text: string, onDone?: () => void) => {
+    if (!window.speechSynthesis) {
+      onDone?.();
+      return;
+    }
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 1.0;
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
+    utterance.lang = agent?.language ?? 'hi-IN';
+    utterance.onstart = () => setSpeaking(true);
+    utterance.onend = () => {
+      setSpeaking(false);
+      onDone?.();
+    };
+    utterance.onerror = () => {
+      setSpeaking(false);
+      onDone?.();
+    };
     window.speechSynthesis.speak(utterance);
   };
 
-  const startCall = async () => {
-    if (!consumeCall(1)) {
-      alert('Plan call quota exceeded! Please upgrade your plan in Plans & Billing.');
-      return;
+  const playAudio = (base64: string | null | undefined, fallbackText: string, onDone?: () => void) => {
+    audioRef.current?.pause();
+    if (base64) {
+      const audio = new Audio(`data:audio/wav;base64,${base64}`);
+      audioRef.current = audio;
+      audio.onplay = () => setSpeaking(true);
+      audio.onended = () => {
+        setSpeaking(false);
+        onDone?.();
+      };
+      audio.onerror = () => speakFallback(fallbackText, onDone);
+      audio.play().catch(() => speakFallback(fallbackText, onDone));
+    } else {
+      speakFallback(fallbackText, onDone);
     }
-    setIsCallActive(true);
-    const greetingMsg: ChatMessage = {
-      id: 'msg_' + Date.now(),
-      sender: 'agent',
-      text: currentAgent.greeting,
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-    setMessages([greetingMsg]);
+  };
 
-    // Request native Sarvam TTS audio from backend API
+  const startSession = async () => {
+    if (!agent) return;
+    setActive(true);
+    setMessages([]);
+    setErrors([]);
+    setLatency({});
+    const greeting = agent.instructions.welcomeMessage || 'Hello, how can I help you today?';
+    pushMessage({ sender: 'agent', text: greeting });
+
+    const started = performance.now();
     try {
       const resp = await api.post('/voice/tts', {
-        text: currentAgent.greeting,
-        language_code: currentAgent.lang,
-        speaker: currentAgent.voice
+        text: greeting,
+        language_code: agent.language,
+        speaker: agent.model.voice,
+        pace: agent.model.speed,
       });
-      if (resp.data && resp.data.audio_base64) {
-        playBase64Audio(resp.data.audio_base64, currentAgent.greeting);
-      } else {
-        speakFallback(currentAgent.greeting);
-      }
-    } catch {
-      speakFallback(currentAgent.greeting);
+      const ms = Math.round(performance.now() - started);
+      setLatency((l) => ({ ...l, tts: ms }));
+      const audio = resp.data?.audio_base64 ?? null;
+      setMessages((prev) => prev.map((m, i) => (i === prev.length - 1 ? { ...m, audioBase64: audio, latencyMs: ms } : m)));
+      playAudio(audio, greeting, scheduleNextTurn);
+      if (!audio) logError(`TTS unavailable: ${resp.data?.detail || resp.data?.status || 'no audio returned'}`);
+    } catch (err) {
+      logError(`Greeting TTS failed: ${apiErrorMessage(err, 'request failed')}`);
+      speakFallback(greeting, scheduleNextTurn);
     }
   };
 
-  const endCall = () => {
-    if (currentAudioRef.current) {
-      currentAudioRef.current.pause();
-      currentAudioRef.current = null;
+  const endSession = () => {
+    setActive(false);
+    activeRef.current = false;
+    setListening(false);
+    setSpeaking(false);
+    audioRef.current?.pause();
+    audioRef.current = null;
+    window.speechSynthesis?.cancel();
+    if (nextTurnTimer.current) clearTimeout(nextTurnTimer.current);
+    if (vadRef.current) {
+      cancelAnimationFrame(vadRef.current.raf);
+      void vadRef.current.ctx.close();
+      vadRef.current = null;
     }
-    window.speechSynthesis.cancel();
-    setIsCallActive(false);
-    setIsSpeaking(false);
-    setSarvamAudioActive(false);
+    if (recorderRef.current?.state === 'recording') {
+      discardRef.current = true;
+      recorderRef.current.stop();
+    }
+    turnBusyRef.current = false;
   };
 
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputText.trim() || !isCallActive) return;
+  const sendMessage = async (text: string) => {
+    if (!text.trim() || !active || !agent || sending) return;
+    const history = messages
+      .filter((m) => m.sender !== 'system')
+      .map((m) => ({ role: m.sender === 'agent' ? 'assistant' : 'user', content: m.text }));
 
-    const userText = inputText;
-    const userMsg: ChatMessage = {
-      id: 'msg_' + Date.now(),
-      sender: 'user',
-      text: userText,
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-    setMessages(prev => [...prev, userMsg]);
-    setInputText('');
-
+    pushMessage({ sender: 'user', text: text.trim() });
+    setInput('');
+    setSending(true);
+    const started = performance.now();
     try {
-      // Call backend API with Sarvam AI reasoning & Bulbul TTS
       const resp = await api.post('/voice/chat', {
-        agent_id: currentAgent.id,
-        message: userText,
-        language: currentAgent.lang
+        agent_id: agent.id,
+        message: text.trim(),
+        language: agent.language,
+        history,
+        with_audio: true,
       });
+      const wallMs = Math.round(performance.now() - started);
+      const ms = resp.data?.latency_ms ?? wallMs;
+      setLatency((l) => ({ ...l, reply: ms }));
+      const reply = resp.data?.reply || '…';
+      pushMessage({ sender: 'agent', text: reply, audioBase64: resp.data?.audio_base64 ?? null, latencyMs: ms, sources: resp.data?.sources ?? [] });
+      playAudio(resp.data?.audio_base64, reply, scheduleNextTurn);
+      if (resp.data?.tts_status?.startsWith('error')) logError(`TTS: ${resp.data.tts_status}`);
+    } catch (err) {
+      logError(`Chat failed: ${apiErrorMessage(err, 'request failed')}`);
+      pushMessage({ sender: 'system', text: 'The agent could not respond. Check the error log and your backend connection.' });
+    } finally {
+      setSending(false);
+    }
+  };
 
-      const reply = resp.data.reply || 'धन्यवाद। आपका अनुरोध दर्ज कर लिया गया है।';
-      const agentReply: ChatMessage = {
-        id: 'msg_' + Date.now(),
-        sender: 'agent',
-        text: reply,
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  const stopVad = () => {
+    if (!vadRef.current) return;
+    cancelAnimationFrame(vadRef.current.raf);
+    void vadRef.current.ctx.close();
+    vadRef.current = null;
+  };
+
+  /** Stops the turn after ~1.2s of silence once the caller has spoken. */
+  const startVad = (stream: MediaStream, recorder: MediaRecorder) => {
+    stopVad();
+    const ctx = new AudioContext();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+    const data = new Uint8Array(analyser.fftSize);
+    let spoke = false;
+    let silenceSince = 0;
+    const startedAt = performance.now();
+
+    const tick = () => {
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / data.length);
+      const now = performance.now();
+
+      if (rms > 0.035) {
+        spoke = true;
+        silenceSince = 0;
+      } else if (spoke) {
+        if (!silenceSince) silenceSince = now;
+        else if (now - silenceSince > 1200) {
+          if (recorder.state === 'recording') recorder.stop();
+          return;
+        }
+      }
+
+      if (now - startedAt > MAX_RECORDING_SECONDS * 1000) {
+        if (!spoke) discardRef.current = true;
+        if (recorder.state === 'recording') recorder.stop();
+        return;
+      }
+
+      if (vadRef.current) vadRef.current.raf = requestAnimationFrame(tick);
+    };
+
+    vadRef.current = { ctx, raf: requestAnimationFrame(tick) };
+  };
+
+  const scheduleNextTurn = () => {
+    if (!handsFreeRef.current || !activeRef.current) return;
+    if (nextTurnTimer.current) clearTimeout(nextTurnTimer.current);
+    nextTurnTimer.current = setTimeout(() => {
+      if (handsFreeRef.current && activeRef.current && !turnBusyRef.current) void startListening();
+    }, 450);
+  };
+
+  const startListening = async () => {
+    if (turnBusyRef.current || transcribing || speaking) return;
+    setMicError(null);
+    if (!window.isSecureContext) {
+      setMicError('Microphone access needs HTTPS or localhost.');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMicError('This browser does not support microphone recording. Try Chrome, Edge or Safari.');
+      return;
+    }
+    turnBusyRef.current = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : MediaRecorder.isTypeSupported('audio/mp4')
+            ? 'audio/mp4'
+            : '';
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      chunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunksRef.current.push(e.data);
       };
-      setMessages(prev => [...prev, agentReply]);
+      recorder.onstop = () => {
+        turnBusyRef.current = false;
+        setListening(false);
+        stopVad();
+        stream.getTracks().forEach((t) => t.stop());
+        if (discardRef.current) {
+          discardRef.current = false;
+          return;
+        }
+        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        void transcribe(blob);
+      };
+      recorder.start();
+      recorderRef.current = recorder;
+      setRecordSeconds(0);
+      setListening(true);
+      startVad(stream, recorder);
+    } catch (err) {
+      turnBusyRef.current = false;
+      const name = (err as DOMException).name;
+      const message =
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? 'Microphone permission denied. Allow it in your browser site settings and retry.'
+          : name === 'NotFoundError'
+            ? 'No microphone was found on this device.'
+            : `Microphone unavailable: ${(err as Error).message}`;
+      setMicError(message);
+      logError(message);
+    }
+  };
 
-      if (resp.data.audio_base64) {
-        playBase64Audio(resp.data.audio_base64, reply);
+  const stopListening = () => {
+    if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+    setListening(false);
+  };
+
+  const transcribe = async (blob: Blob) => {
+    if (!agent) return;
+    setTranscribing(true);
+    setMicError(null);
+    const started = performance.now();
+    try {
+      const ext = blob.type.includes('webm') ? 'webm' : blob.type.includes('mp4') ? 'mp4' : blob.type.includes('ogg') ? 'ogg' : 'wav';
+      const normalizedType = blob.type.split(';')[0].trim() || 'audio/webm';
+      const upload = new File([blob], `speech.${ext}`, { type: normalizedType });
+      const form = new FormData();
+      form.append('file', upload);
+      form.append('language_code', agent.language);
+      form.append('mode', 'transcribe');
+      const resp = await api.post('/voice/stt', form, { headers: { 'Content-Type': 'multipart/form-data' } });
+      const ms = Math.round(performance.now() - started);
+      setLatency((l) => ({ ...l, stt: ms }));
+      const transcript = String(resp.data?.transcript ?? '').trim();
+      if (!transcript) {
+        setMicError('Speech recognition returned an empty transcript. Try speaking a little longer.');
+        logError('Speech recognition returned an empty transcript.');
+        return;
+      }
+      if (handsFreeRef.current && activeRef.current) {
+        await sendMessage(transcript);
       } else {
-        speakFallback(reply);
+        setInput(transcript);
+        requestAnimationFrame(() => inputRef.current?.focus());
       }
     } catch (err) {
-      console.error('Chat error:', err);
-      const fallbackReply = 'जी, मैं आपकी बात समझ गया हूँ। क्या मैं आपकी कुछ और मदद कर सकता हूँ?';
-      const agentReply: ChatMessage = {
-        id: 'msg_' + Date.now(),
-        sender: 'agent',
-        text: fallbackReply,
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      };
-      setMessages(prev => [...prev, agentReply]);
-      speakFallback(fallbackReply);
+      const message = `Speech recognition failed: ${apiErrorMessage(err, 'request failed')}`;
+      setMicError(message);
+      logError(message);
+    } finally {
+      setTranscribing(false);
     }
   };
 
-  return (
-    <div className="space-y-6">
-      
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center space-x-2">
-            <Sparkles className="w-6 h-6 text-brand-400" />
-            <span>Interactive Voice Playground</span>
-          </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Connected to <strong>Sarvam Bulbul:v3 API</strong> for real-time Indic neural speech synthesis.
-          </p>
-        </div>
-
-        {/* Agent Selector */}
-        <div className="flex items-center space-x-2">
-          <span className="text-xs text-slate-400">Agent:</span>
-          <select
-            value={selectedAgent}
-            disabled={isCallActive}
-            onChange={(e) => setSelectedAgent(e.target.value)}
-            className="px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs font-semibold text-white focus:outline-none focus:border-brand-500"
-          >
-            {agents.map(a => (
-              <option key={a.id} value={a.id}>{a.name} ({a.lang})</option>
-            ))}
-          </select>
-        </div>
+  if (agentsLoading) {
+    return (
+      <div className="flex items-center justify-center py-24">
+        <Loader2 className="h-5 w-5 animate-spin text-brand-500" />
       </div>
+    );
+  }
 
-      {/* Main Grid: Interactive Call Visualizer & Transcript Stream */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        
-        {/* Left Column: Call Control & Audio Visualizer (5 cols) */}
-        <div className="lg:col-span-5 space-y-4">
-          
-          <div className="p-6 rounded-3xl glass-card border border-white/10 text-center flex flex-col items-center justify-between min-h-[460px] relative overflow-hidden">
-            
-            {/* Ambient pulse */}
-            {isCallActive && (
-              <div className="absolute inset-0 bg-brand-500/10 blur-[90px] pointer-events-none animate-pulse-glow"></div>
+  if (!agent) {
+    return (
+      <EmptyState
+        icon={<Bot className="h-5 w-5" />}
+        title="No agents available"
+        description="Create an agent first, then return to the playground to test it."
+        action={<Link to="/agents/new"><Button>Create agent</Button></Link>}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="Agent playground"
+        description="Test the agent over text or voice before it handles a real call. Replies use the live Sarvam pipeline."
+        actions={
+          <>
+            <Select value={agent.id} onChange={(e) => setAgentId(e.target.value)} disabled={active} className="h-9 w-full min-w-[200px] text-xs sm:w-64" aria-label="Select agent">
+              {agents.map((a) => (
+                <option key={a.id} value={a.id}>{a.name}</option>
+              ))}
+            </Select>
+            {active ? (
+              <Button variant="danger" leftIcon={<PhoneOff className="h-4 w-4" />} onClick={endSession}>End session</Button>
+            ) : (
+              <Button leftIcon={<PhoneCall className="h-4 w-4" />} onClick={() => void startSession()}>Start session</Button>
             )}
+          </>
+        }
+      />
 
-            {/* Agent Status Header */}
-            <div className="w-full flex items-center justify-between pb-3 border-b border-white/5">
-              <div className="flex items-center space-x-2 text-left">
-                <div className="w-8 h-8 rounded-full bg-brand-600/30 text-brand-300 flex items-center justify-center font-bold text-xs">
-                  {currentAgent.voice.charAt(0).toUpperCase()}
-                </div>
-                <div>
-                  <p className="text-xs font-bold text-white">{currentAgent.name}</p>
-                  <p className="text-[10px] text-slate-400">{currentAgent.lang} • Sarvam Bulbul:v3</p>
+      <div className="grid gap-5 lg:grid-cols-12">
+        {/* Left rail */}
+        <div className="space-y-4 lg:col-span-4 xl:col-span-3">
+          <Card>
+            <CardHeader>
+              <div>
+                <CardTitle>Agent configuration</CardTitle>
+                <CardDescription>Used for this session</CardDescription>
+              </div>
+              <Link to={`/agents/${agent.id}/edit`} className="text-ink-400 hover:text-ink-700" title="Edit agent">
+                <ArrowUpRight className="h-4 w-4" />
+              </Link>
+            </CardHeader>
+            <CardContent className="space-y-3 text-[12px]">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-md border border-line bg-canvas text-ink-500"><Bot className="h-4 w-4" /></span>
+                <div className="min-w-0">
+                  <p className="truncate font-medium text-ink-900">{agent.name}</p>
+                  <p className="text-[10.5px] text-muted">{languageName(agent.language)}</p>
                 </div>
               </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                isCallActive 
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 animate-pulse' 
-                  : 'bg-slate-800 text-slate-400'
-              }`}>
-                {isCallActive ? (isSpeaking ? (sarvamAudioActive ? 'Sarvam AI Speaking' : 'Speaking...') : 'Listening...') : 'Ready to Connect'}
-              </span>
-            </div>
+              {[
+                ['LLM', agent.model.llm],
+                ['STT', agent.model.stt],
+                ['TTS', `${agent.model.tts} · ${agent.model.voice}`],
+                ['Knowledge', `${agent.knowledgeBaseIds.length} attached`],
+                ['Speed', `${agent.model.speed.toFixed(2)}×`],
+              ].map(([k, v]) => (
+                <div key={k} className="flex items-center justify-between gap-3 border-t border-line pt-2 text-[11px] first:border-0 first:pt-0">
+                  <span className="text-muted">{k}</span>
+                  <span className="truncate font-medium text-ink-700">{v}</span>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
 
-            {/* Audio Waveform Orb */}
-            <div className="my-auto flex flex-col items-center justify-center py-6">
-              <div className={`relative w-36 h-36 rounded-full flex items-center justify-center transition-all ${
-                isCallActive 
-                  ? (isSpeaking ? 'scale-110 shadow-glow bg-gradient-to-tr from-brand-600 to-purple-600' : 'bg-slate-900 border-2 border-brand-500/40') 
-                  : 'bg-slate-900/60 border border-white/10'
-              }`}>
-                <Bot className={`w-16 h-16 ${isCallActive ? 'text-white' : 'text-slate-600'}`} />
-
-                {/* Animated Wave Bars */}
-                {isCallActive && isSpeaking && (
-                  <div className="absolute -bottom-5 flex items-center space-x-1.5 px-3 py-1 rounded-full bg-slate-900/90 border border-brand-500/40">
-                    <span className="w-1 bg-brand-400 animate-wave rounded-full"></span>
-                    <span className="w-1 bg-indigo-400 animate-wave rounded-full delay-100"></span>
-                    <span className="w-1 bg-purple-400 animate-wave rounded-full delay-200"></span>
-                    <span className="w-1 bg-emerald-400 animate-wave rounded-full delay-300"></span>
-                    <span className="w-1 bg-cyan-400 animate-wave rounded-full delay-150"></span>
-                  </div>
-                )}
-              </div>
-
-              <p className="mt-6 text-xs text-slate-400">
-                {isCallActive 
-                  ? (isSpeaking ? 'Streaming Sarvam 8kHz audio waveform...' : 'Type your answer or query below') 
-                  : 'Press "Start Voice Call" to test live audio'}
+          <Card>
+            <CardHeader>
+              <CardTitle>Turn latency</CardTitle>
+              <Badge variant="neutral">Measured</Badge>
+            </CardHeader>
+            <CardContent className="space-y-2">
+              {[
+                { label: 'STT (Sarvam)', value: latency.stt, icon: <Mic className="h-3.5 w-3.5" /> },
+                { label: 'LLM + TTS reply', value: latency.reply, icon: <Zap className="h-3.5 w-3.5" /> },
+                { label: 'TTS (greeting)', value: latency.tts, icon: <Volume2 className="h-3.5 w-3.5" /> },
+              ].map((m) => (
+                <div key={m.label} className="flex items-center justify-between rounded-md border border-line bg-canvas/50 px-2.5 py-1.5 text-[11px]">
+                  <span className="flex items-center gap-1.5 text-ink-600"><span className="text-ink-400">{m.icon}</span>{m.label}</span>
+                  <span className={cn('num font-mono font-medium', m.value ? 'text-ink-900' : 'text-ink-300')}>{m.value ? `${m.value} ms` : '—'}</span>
+                </div>
+              ))}
+              <p className="pt-1 text-[10px] leading-relaxed text-ink-400">
+                Voice input is recorded in the browser and transcribed by Sarvam Saaras; replies are generated and spoken by the platform backend.
               </p>
-            </div>
+            </CardContent>
+          </Card>
 
-            {/* Call Action Controls */}
-            <div className="w-full pt-4 border-t border-white/5 flex items-center justify-center space-x-4">
-              {!isCallActive ? (
-                <button
-                  onClick={startCall}
-                  className="w-full btn-primary-gradient py-3.5 rounded-2xl text-xs font-bold text-white shadow-glow flex items-center justify-center space-x-2"
-                >
-                  <PhoneCall className="w-4 h-4" />
-                  <span>Start Voice Call (Playground)</span>
-                </button>
+          <Card>
+            <CardHeader>
+              <CardTitle>Error log</CardTitle>
+              {errors.length > 0 && <button onClick={() => setErrors([])} className="text-[11px] text-ink-400 hover:text-ink-700">Clear</button>}
+            </CardHeader>
+            <CardContent>
+              {errors.length === 0 ? (
+                <p className="py-2 text-center text-[11px] text-ink-400">No errors in this session.</p>
               ) : (
-                <div className="w-full flex items-center justify-between gap-3">
-                  <button
-                    onClick={() => setIsMuted(!isMuted)}
-                    className={`flex-1 py-3 rounded-xl border text-xs font-semibold flex items-center justify-center space-x-2 transition-all ${
-                      isMuted 
-                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-300' 
-                        : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/10'
-                    }`}
-                  >
-                    {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-                    <span>{isMuted ? 'Unmute' : 'Mute'}</span>
-                  </button>
+                <ul className="max-h-48 space-y-2 overflow-y-auto">
+                  {errors.map((e) => (
+                    <li key={e.id} className="rounded-md border border-red-100 bg-red-50/60 px-2.5 py-1.5 text-[10.5px] leading-snug text-red-700">
+                      <span className="num mr-1.5 font-mono text-red-400">{formatTime(e.at)}</span>
+                      {e.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </CardContent>
+          </Card>
+        </div>
 
-                  <button
-                    onClick={endCall}
-                    className="flex-1 py-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center justify-center space-x-2 shadow-lg transition-all"
-                  >
-                    <PhoneOff className="w-4 h-4" />
-                    <span>Hang Up</span>
-                  </button>
-                </div>
+        {/* Conversation */}
+        <Card className="flex min-h-[560px] flex-col lg:col-span-8 xl:col-span-9">
+          <CardHeader className="items-center">
+            <div className="flex items-center gap-2.5">
+              <span className="relative flex h-2 w-2">
+                {active && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />}
+                <span className={cn('relative inline-flex h-2 w-2 rounded-full', active ? 'bg-emerald-500' : 'bg-ink-300')} />
+              </span>
+              <div>
+                <CardTitle>{active ? 'Session in progress' : 'Session idle'}</CardTitle>
+                <CardDescription>
+                  {active
+                    ? speaking
+                      ? 'Agent is speaking…'
+                      : listening
+                        ? `Recording… ${recordSeconds}s / ${MAX_RECORDING_SECONDS}s`
+                        : transcribing
+                          ? 'Transcribing your speech…'
+                          : 'Waiting for your message'
+                    : 'Start a session to talk to the agent.'}
+                </CardDescription>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Badge variant="outline" className="hidden sm:inline-flex"><Languages className="mr-1 h-3 w-3" /> {languageName(agent.language)}</Badge>
+              {messages.length > 0 && (
+                <Button variant="ghost" size="sm" leftIcon={<RotateCcw className="h-3.5 w-3.5" />} onClick={() => setMessages([])}>Reset</Button>
               )}
             </div>
+          </CardHeader>
 
-          </div>
-
-          {/* Latency Telemetry Widget */}
-          <div className="p-4 rounded-2xl glass-panel border border-white/10 text-xs">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center space-x-1.5 mb-2.5">
-              <Zap className="w-3.5 h-3.5 text-amber-400" />
-              <span>Realtime Pipeline Latency</span>
-            </p>
-            <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                <p className="text-[10px] text-slate-400">STT (Speech)</p>
-                <p className="font-mono font-bold text-emerald-400 mt-0.5">85ms</p>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                <p className="text-[10px] text-slate-400">LLM Reasoning</p>
-                <p className="font-mono font-bold text-indigo-400 mt-0.5">115ms</p>
-              </div>
-              <div className="p-2 rounded-lg bg-slate-900/60 border border-white/5">
-                <p className="text-[10px] text-slate-400">Bulbul TTS</p>
-                <p className="font-mono font-bold text-purple-400 mt-0.5">180ms</p>
-              </div>
-            </div>
-          </div>
-
-        </div>
-
-        {/* Right Column: Real-time Transcript & Dialog Stream (7 cols) */}
-        <div className="lg:col-span-7 flex flex-col rounded-3xl glass-card border border-white/10 min-h-[520px] p-5">
-          
-          <div className="flex items-center justify-between pb-3 border-b border-white/5">
-            <div>
-              <h3 className="text-sm font-bold text-white">Live Conversation Transcript</h3>
-              <p className="text-xs text-slate-400">Directly connected to Sarvam AI voice engine</p>
-            </div>
-            {messages.length > 0 && (
-              <button
-                onClick={() => setMessages([])}
-                className="text-xs text-slate-400 hover:text-white flex items-center space-x-1"
-                title="Clear transcript"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Reset</span>
-              </button>
-            )}
-          </div>
-
-          {/* Transcript Messages list */}
-          <div className="flex-1 overflow-y-auto py-4 space-y-3.5 max-h-[380px] pr-2">
+          <div className="flex-1 space-y-4 overflow-y-auto px-5 py-5">
             {messages.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500">
-                <Bot className="w-10 h-10 mb-2 opacity-40" />
-                <p className="text-xs">No active conversation yet.</p>
-                <p className="text-[11px] text-slate-600 mt-0.5">Click "Start Voice Call" to hear the live Sarvam voice.</p>
+              <div className="flex h-full min-h-[280px] flex-col items-center justify-center text-center">
+                <span className="flex h-10 w-10 items-center justify-center rounded-lg border border-line bg-canvas text-ink-400"><Sparkles className="h-4 w-4" /></span>
+                <p className="mt-3 text-[13px] font-medium text-ink-700">Nothing to show yet</p>
+                <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed text-muted">
+                  Press <strong>Start session</strong> to hear the agent's greeting, then reply by text or microphone.
+                </p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex items-start space-x-2.5 ${msg.sender === 'user' ? 'justify-end' : 'justify-start'}`}
-                >
-                  {msg.sender === 'agent' && (
-                    <div className="w-7 h-7 rounded-lg bg-brand-600/30 text-brand-300 flex items-center justify-center text-xs font-bold shrink-0">
-                      AI
-                    </div>
+              messages.map((m) => (
+                <div key={m.id} className={cn('flex gap-2.5', m.sender === 'user' ? 'justify-end' : 'justify-start')}>
+                  {m.sender !== 'user' && (
+                    <span className={cn('mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[10px] font-semibold', m.sender === 'agent' ? 'bg-brand-50 text-brand-700' : 'bg-red-50 text-red-600')}>
+                      {m.sender === 'agent' ? 'AI' : <AlertTriangle className="h-3.5 w-3.5" />}
+                    </span>
                   )}
-
-                  <div className={`p-3 rounded-2xl max-w-sm sm:max-w-md text-xs ${
-                    msg.sender === 'user' 
-                      ? 'bg-brand-600 text-white rounded-br-none shadow-glow-sm' 
-                      : 'bg-slate-900/90 text-slate-200 border border-white/10 rounded-bl-none'
-                  }`}>
-                    <p className="leading-relaxed">{msg.text}</p>
-                    <span className="block text-[9px] text-slate-400 mt-1 text-right">{msg.time}</span>
+                  <div className={cn('max-w-[85%] sm:max-w-[75%]', m.sender === 'user' && 'text-right')}>
+                    <div className={cn('inline-block rounded-lg border px-3.5 py-2.5 text-left text-[12.5px] leading-relaxed', m.sender === 'user' ? 'rounded-tr-sm border-brand-600 bg-brand-600 text-white' : m.sender === 'agent' ? 'rounded-tl-sm border-line bg-white text-ink-800' : 'rounded-tl-sm border-red-100 bg-red-50 text-red-700')}>
+                      {m.text}
+                      {m.sender === 'agent' && m.audioBase64 && (
+                        <button onClick={() => playAudio(m.audioBase64, m.text)} className="mt-1.5 flex items-center gap-1 text-[10px] font-medium text-brand-600 hover:text-brand-700">
+                          <Volume2 className="h-3 w-3" /> Replay audio
+                        </button>
+                      )}
+                      {m.sources && m.sources.length > 0 && (
+                        <p className="mt-1.5 border-t border-line pt-1 text-[9.5px] text-ink-400">
+                          Grounded in: {m.sources.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                    <div className={cn('mt-1 flex items-center gap-2 text-[9.5px] text-ink-400', m.sender === 'user' ? 'justify-end' : 'justify-start')}>
+                      <span>{formatTime(m.at)}</span>
+                      {m.latencyMs && <span className="num inline-flex items-center gap-0.5 font-mono"><Clock3 className="h-2.5 w-2.5" /> {m.latencyMs} ms</span>}
+                    </div>
                   </div>
-
-                  {msg.sender === 'user' && (
-                    <div className="w-7 h-7 rounded-lg bg-purple-600/30 text-purple-300 flex items-center justify-center text-xs font-bold shrink-0">
-                      Me
-                    </div>
-                  )}
                 </div>
               ))
             )}
-            <div ref={chatBottomRef} />
+            {transcribing && (
+              <div className="flex justify-end">
+                <p className="flex items-center gap-1.5 rounded-lg border border-dashed border-brand-200 bg-brand-50/50 px-3 py-2 text-[11.5px] italic text-brand-700">
+                  <Loader2 className="h-3 w-3 animate-spin" /> Transcribing…
+                </p>
+              </div>
+            )}
+            <div ref={bottomRef} />
           </div>
 
-          {/* User Input Bar */}
-          <form onSubmit={handleSendMessage} className="pt-3 border-t border-white/5 flex items-center space-x-2">
-            <input
-              type="text"
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-              disabled={!isCallActive}
-              placeholder={isCallActive ? "Type (e.g. हाँ, मुझे भुगतान करना है) and hit Send..." : "Start call to test..."}
-              className="flex-1 px-4 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-brand-500 disabled:opacity-50"
-            />
-            <button
-              type="submit"
-              disabled={!isCallActive || !inputText.trim()}
-              className="btn-primary-gradient px-4 py-2.5 rounded-xl text-xs font-bold text-white shadow-glow-sm disabled:opacity-40 flex items-center space-x-1"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Send</span>
-            </button>
-          </form>
+          <div className="border-t border-line p-3 sm:p-4">
+            <form onSubmit={(e) => { e.preventDefault(); void sendMessage(input); }} className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={listening ? stopListening : () => void startListening()}
+                disabled={transcribing}
+                className={cn(
+                  'flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors disabled:opacity-40',
+                  listening
+                    ? 'animate-pulse-soft border-red-200 bg-red-50 text-red-600'
+                    : 'border-line bg-white text-ink-500 hover:bg-ink-50',
+                )}
+                title={listening ? 'Stop recording' : 'Speak your reply'}
+                aria-label={listening ? 'Stop recording' : 'Speak your reply'}
+              >
+                {transcribing ? <Loader2 className="h-4 w-4 animate-spin" /> : listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              </button>
+              <input
+                ref={inputRef}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                disabled={!active}
+                placeholder={active ? 'Type a reply, or use the microphone…' : 'Start a session to chat…'}
+                className="h-9 flex-1 rounded-md border border-line bg-white px-3 text-[12.5px] text-ink placeholder:text-ink-300 focus:border-brand-500 focus:outline-none focus:ring-[3px] focus:ring-brand-600/15 disabled:bg-canvas disabled:text-ink-400"
+              />
+              <Button type="submit" size="md" disabled={!active || !input.trim()} loading={sending} rightIcon={<Send className="h-3.5 w-3.5" />}>Send</Button>
+            </form>
 
-        </div>
-
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+              {micError ? (
+                <span className="flex items-center gap-1 font-medium text-red-600">
+                  <AlertTriangle className="h-3 w-3 shrink-0" /> {micError}
+                </span>
+              ) : listening ? (
+                <span className="flex items-center gap-1 text-red-600">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-red-500" />
+                  {handsFree ? 'Listening… speak now' : 'Recording…'} {recordSeconds}s / {MAX_RECORDING_SECONDS}s – click the mic to stop
+                </span>
+              ) : transcribing ? (
+                <span className="flex items-center gap-1 text-brand-700">
+                  <Loader2 className="h-3 w-3 animate-spin" /> Transcribing with Sarvam Saaras…
+                </span>
+              ) : (
+                <span className="text-ink-400">Microphone audio (max {MAX_RECORDING_SECONDS}s) is transcribed by Sarvam Saaras.</span>
+              )}
+              <label className="flex cursor-pointer items-center gap-1.5 text-ink-500">
+                <input
+                  type="checkbox"
+                  checked={handsFree}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setHandsFree(next);
+                    handsFreeRef.current = next;
+                    if (next && active && !listening && !speaking) void startListening();
+                    if (!next && listening) stopListening();
+                  }}
+                  className="h-3 w-3 accent-brand-600"
+                />
+                Hands-free (auto mic &amp; send)
+              </label>
+            </div>
+          </div>
+        </Card>
       </div>
-
     </div>
   );
 };

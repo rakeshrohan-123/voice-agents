@@ -1,162 +1,291 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import api from '../services/api';
+import type { PlanId } from '../lib/types';
 
-export interface User {
+export interface SessionUser {
   id: string;
-  email: string;
   name: string;
+  email: string;
+  company: string;
+  phone: string;
   role: 'admin' | 'user';
-  clientName: string;
-  plan: 'free' | 'starter' | 'premium';
+  plan: PlanId;
   callsUsed: number;
-  callsLimit: number; // 100 for free, 200 for starter, -1 for unlimited
+  callsLimit: number; // -1 = unlimited
+  minutesUsed: number;
+  minutesLimit: number; // -1 = unlimited
+  credits: number;
+  joinedAt: string;
 }
 
-interface AuthContextType {
-  user: User | null;
+export interface SignupPayload {
+  name: string;
+  email: string;
+  company: string;
+  phone: string;
+  password: string;
+}
+
+interface AuthContextValue {
+  user: SessionUser | null;
   token: string | null;
-  login: (email: string, role?: 'admin' | 'user') => void;
-  signup: (name: string, email: string, clientName: string, plan?: 'free' | 'starter' | 'premium') => void;
+  isAuthenticated: boolean;
+  loading: boolean;
+  login: (email: string, password: string, remember?: boolean) => Promise<{ ok: boolean; error?: string }>;
+  signup: (payload: SignupPayload) => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
-  upgradePlan: (plan: 'free' | 'starter' | 'premium') => void;
+  updateUser: (patch: Partial<SessionUser>) => void;
   consumeCall: (count?: number) => boolean;
   switchRole: (role: 'admin' | 'user') => void;
-  isAuthenticated: boolean;
 }
 
-const defaultUser: User = {
-  id: 'usr_88231',
-  email: 'founder@fintech.in',
-  name: 'Rohan Sharma',
-  role: 'user',
-  clientName: 'Fintech Innovations Ltd',
-  plan: 'free',
-  callsUsed: 18,
-  callsLimit: 100,
-};
+const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+const SESSION_KEY = 'vayu_session';
+const TOKEN_KEY = 'voice_agents_token';
+
+/**
+ * Real authentication against the FastAPI backend.
+ * Set VITE_REAL_AUTH=false only for design previews without a backend.
+ */
+const REAL_AUTH = import.meta.env.VITE_REAL_AUTH !== 'false';
+
+interface ApiUser {
+  id: string;
+  name: string;
+  email: string;
+  company: string;
+  phone: string;
+  role: string;
+  plan: PlanId;
+  callsUsed: number;
+  callsLimit: number;
+  minutesUsed: number;
+  minutesLimit: number;
+  credits: number;
+  joinedAt: string;
+}
+
+function fromApiUser(me: ApiUser): SessionUser {
+  return {
+    id: String(me.id),
+    name: me.name,
+    email: me.email,
+    company: me.company,
+    phone: me.phone ?? '',
+    role: me.role === 'admin' ? 'admin' : 'user',
+    plan: (me.plan as PlanId) ?? 'trial',
+    callsUsed: me.callsUsed ?? 0,
+    callsLimit: me.callsLimit ?? 100,
+    minutesUsed: me.minutesUsed ?? 0,
+    minutesLimit: me.minutesLimit ?? 60,
+    credits: me.credits ?? 60,
+    joinedAt: me.joinedAt ?? new Date().toISOString(),
+  };
+}
+
+function readStoredSession(): { user: SessionUser | null; token: string | null } {
+  const raw = localStorage.getItem(SESSION_KEY) ?? sessionStorage.getItem(SESSION_KEY);
+  const token = localStorage.getItem(TOKEN_KEY) ?? sessionStorage.getItem(TOKEN_KEY);
+  if (!raw) return { user: null, token };
+  try {
+    return { user: JSON.parse(raw) as SessionUser, token };
+  } catch {
+    return { user: null, token };
+  }
+}
+
+function makeLocalUser(email: string, name?: string, company?: string): SessionUser {
+  return {
+    id: 'usr_' + Math.random().toString(36).slice(2, 9),
+    name: name || email.split('@')[0].replace(/[._-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    email,
+    company: company || 'My Organization',
+    phone: '',
+    role: 'user',
+    plan: 'trial',
+    callsUsed: 0,
+    callsLimit: 100,
+    minutesUsed: 0,
+    minutesLimit: 60,
+    credits: 60,
+    joinedAt: new Date().toISOString(),
+  };
+}
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<User | null>(() => {
-    const saved = localStorage.getItem('voice_agents_user');
-    return saved ? JSON.parse(saved) : defaultUser;
-  });
-
-  const [token, setToken] = useState<string | null>(() => {
-    return localStorage.getItem('voice_agents_token') || 'mock_jwt_token_active';
-  });
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (user) {
-      localStorage.setItem('voice_agents_user', JSON.stringify(user));
-    } else {
-      localStorage.removeItem('voice_agents_user');
+    const stored = readStoredSession();
+    setUser(stored.user);
+    setToken(stored.token);
+
+    if (!REAL_AUTH || !stored.user || !stored.token) {
+      if (REAL_AUTH && stored.user && !stored.token) {
+        localStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(SESSION_KEY);
+        setUser(null);
+      }
+      setLoading(false);
+      return;
     }
-  }, [user]);
 
-  const login = (email: string, role: 'admin' | 'user' = 'user') => {
-    const isSpecialAdmin = email.toLowerCase().includes('admin') || role === 'admin';
-    const newUser: User = {
-      id: isSpecialAdmin ? 'admin_001' : 'usr_' + Math.floor(Math.random() * 90000 + 10000),
-      email: email,
-      name: isSpecialAdmin ? 'Platform Administrator' : email.split('@')[0],
-      role: isSpecialAdmin ? 'admin' : 'user',
-      clientName: isSpecialAdmin ? 'Global Admin Operations' : 'Enterprise Solutions',
-      plan: isSpecialAdmin ? 'premium' : 'free',
-      callsUsed: isSpecialAdmin ? 120 : 12,
-      callsLimit: isSpecialAdmin ? -1 : 100,
+    // Validate the persisted token against the backend before trusting it.
+    let cancelled = false;
+    api
+      .get<ApiUser>('/auth/me')
+      .then((resp) => {
+        if (cancelled) return;
+        const mapped = fromApiUser(resp.data);
+        setUser(mapped);
+        const store = localStorage.getItem(TOKEN_KEY) ? localStorage : sessionStorage;
+        store.setItem(SESSION_KEY, JSON.stringify(mapped));
+      })
+      .catch((err: { response?: { status?: number } }) => {
+        if (cancelled) return;
+        if (err.response?.status === 401 || err.response?.status === 403) {
+          localStorage.removeItem(SESSION_KEY);
+          localStorage.removeItem(TOKEN_KEY);
+          sessionStorage.removeItem(SESSION_KEY);
+          sessionStorage.removeItem(TOKEN_KEY);
+          setUser(null);
+          setToken(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
     };
-    setUser(newUser);
-    const mockToken = 'jwt_token_' + Date.now();
-    setToken(mockToken);
-    localStorage.setItem('voice_agents_token', mockToken);
-  };
+  }, []);
 
-  const signup = (
-    name: string,
-    email: string,
-    clientName: string,
-    plan: 'free' | 'starter' | 'premium' = 'free'
-  ) => {
-    const limit = plan === 'free' ? 100 : plan === 'starter' ? 200 : -1;
-    const newUser: User = {
-      id: 'usr_' + Math.floor(Math.random() * 90000 + 10000),
-      email,
-      name,
-      role: 'user',
-      clientName,
-      plan,
-      callsUsed: 0,
-      callsLimit: limit,
-    };
-    setUser(newUser);
-    const mockToken = 'jwt_token_' + Date.now();
-    setToken(mockToken);
-    localStorage.setItem('voice_agents_token', mockToken);
-  };
+  const persist = useCallback((nextUser: SessionUser | null, nextToken: string | null, remember: boolean) => {
+    const store = remember ? localStorage : sessionStorage;
+    const other = remember ? sessionStorage : localStorage;
+    other.removeItem(SESSION_KEY);
+    other.removeItem(TOKEN_KEY);
+    if (nextUser) store.setItem(SESSION_KEY, JSON.stringify(nextUser));
+    else store.removeItem(SESSION_KEY);
+    if (nextToken) store.setItem(TOKEN_KEY, nextToken);
+    else store.removeItem(TOKEN_KEY);
+    setUser(nextUser);
+    setToken(nextToken);
+  }, []);
 
-  const logout = () => {
-    setUser(null);
-    setToken(null);
-    localStorage.removeItem('voice_agents_user');
-    localStorage.removeItem('voice_agents_token');
-  };
+  const login = useCallback(
+    async (email: string, password: string, remember = true): Promise<{ ok: boolean; error?: string }> => {
+      const normalized = email.trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) return { ok: false, error: 'Enter a valid email address.' };
+      if (password.length < 6) return { ok: false, error: 'Password must be at least 6 characters.' };
 
-  const upgradePlan = (newPlan: 'free' | 'starter' | 'premium') => {
-    if (!user) return;
-    const newLimit = newPlan === 'free' ? 100 : newPlan === 'starter' ? 200 : -1;
-    setUser({
-      ...user,
-      plan: newPlan,
-      callsLimit: newLimit,
-    });
-  };
+      if (REAL_AUTH) {
+        try {
+          const resp = await api.post('/auth/login', { email: normalized, password });
+          const accessToken = resp.data?.access_token as string | undefined;
+          if (!accessToken) return { ok: false, error: 'The server did not return a session token.' };
+          const nextUser = resp.data?.user ? fromApiUser(resp.data.user as ApiUser) : makeLocalUser(normalized);
+          persist(nextUser, accessToken, remember);
+          return { ok: true };
+        } catch (err) {
+          const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+          return { ok: false, error: detail || 'Unable to sign in. Check your credentials and try again.' };
+        }
+      }
 
-  const consumeCall = (count: number = 1): boolean => {
-    if (!user) return false;
-    if (user.callsLimit !== -1 && user.callsUsed + count > user.callsLimit) {
-      return false; // Quota exceeded
-    }
-    setUser({
-      ...user,
-      callsUsed: user.callsUsed + count,
-    });
-    return true;
-  };
-
-  const switchRole = (newRole: 'admin' | 'user') => {
-    if (!user) return;
-    setUser({
-      ...user,
-      role: newRole,
-      plan: newRole === 'admin' ? 'premium' : user.plan,
-      callsLimit: newRole === 'admin' ? -1 : user.callsLimit,
-    });
-  };
-
-  return (
-    <AuthContext.Provider
-      value={{
-        user,
-        token,
-        login,
-        signup,
-        logout,
-        upgradePlan,
-        consumeCall,
-        switchRole,
-        isAuthenticated: !!user,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+      persist(makeLocalUser(normalized), `session_${Date.now()}`, remember);
+      return { ok: true };
+    },
+    [persist],
   );
+
+  const signup = useCallback(
+    async (payload: SignupPayload): Promise<{ ok: boolean; error?: string }> => {
+      if (REAL_AUTH) {
+        try {
+          const resp = await api.post('/auth/signup', {
+            name: payload.name,
+            email: payload.email,
+            company: payload.company,
+            phone: payload.phone,
+            password: payload.password,
+          });
+          const accessToken = resp.data?.access_token as string | undefined;
+          if (!accessToken) return { ok: false, error: 'The server did not return a session token.' };
+          const nextUser = resp.data?.user ? fromApiUser(resp.data.user as ApiUser) : makeLocalUser(payload.email, payload.name, payload.company);
+          persist(nextUser, accessToken, true);
+          return { ok: true };
+        } catch (err) {
+          const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+          return { ok: false, error: detail || 'Unable to create your account right now.' };
+        }
+      }
+
+      const nextUser = makeLocalUser(payload.email, payload.name, payload.company);
+      nextUser.phone = payload.phone;
+      persist(nextUser, `session_${Date.now()}`, true);
+      return { ok: true };
+    },
+    [persist],
+  );
+
+  const logout = useCallback(() => {
+    persist(null, null, true);
+  }, [persist]);
+
+  const updateUser = useCallback((patch: Partial<SessionUser>) => {
+    setUser((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      const store = localStorage.getItem(SESSION_KEY) ? localStorage : sessionStorage;
+      store.setItem(SESSION_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const consumeCall = useCallback(
+    (count = 1): boolean => {
+      if (!user) return false;
+      if (user.callsLimit !== -1 && user.callsUsed + count > user.callsLimit) return false;
+      updateUser({ callsUsed: user.callsUsed + count });
+      return true;
+    },
+    [user, updateUser],
+  );
+
+  /** Dev-only preview helper; the real role comes from the backend JWT. */
+  const switchRole = useCallback(
+    (role: 'admin' | 'user') => {
+      updateUser({ role });
+    },
+    [updateUser],
+  );
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      user,
+      token,
+      isAuthenticated: !!user,
+      loading,
+      login,
+      signup,
+      logout,
+      updateUser,
+      consumeCall,
+      switchRole,
+    }),
+    [user, token, loading, login, signup, logout, updateUser, consumeCall, switchRole],
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
-export const useAuth = () => {
+export const useAuth = (): AuthContextValue => {
   const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
+  if (!context) throw new Error('useAuth must be used within an AuthProvider');
   return context;
 };

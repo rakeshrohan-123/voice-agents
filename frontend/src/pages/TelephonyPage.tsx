@@ -1,489 +1,572 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { 
-  PhoneCall, 
-  PhoneForwarded, 
-  Plus, 
-  CheckCircle2, 
-  Clock, 
-  ShieldCheck, 
-  Sliders, 
-  Bot, 
-  ArrowRight,
-  Sparkles,
+import {
   AlertCircle,
-  Building,
-  Check,
-  X,
-  Radio,
+  ArrowRight,
+  CheckCircle2,
+  Copy,
   FileCheck2,
-  ExternalLink
+  Info,
+  Loader2,
+  MoreHorizontal,
+  Phone,
+  PhoneForwarded,
+  PhoneIncoming,
+  PhoneOutgoing,
+  Plus,
+  Radio,
+  Server,
+  ShieldCheck,
+  Trash2,
 } from 'lucide-react';
-
 import api from '../services/api';
+import { useAgents } from '../context/AgentsContext';
+import { PageHeader } from '../components/ui/PageHeader';
+import { Button } from '../components/ui/Button';
+import { Badge } from '../components/ui/Badge';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/Card';
+import { Field, Input, RadioCard, Select } from '../components/ui/Form';
+import { Modal } from '../components/ui/Modal';
+import { PhoneStatusBadge } from '../components/ui/StatusBadge';
+import { DataTable } from '../components/ui/Table';
+import { Dropdown, DropdownItem, DropdownSeparator } from '../components/ui/Dropdown';
+import type { PhoneNumber } from '../lib/types';
+import { apiErrorMessage, formatDate } from '../lib/utils';
+
+type CallState = 'idle' | 'dialing' | 'dispatched' | 'error';
+
+interface DispatchResult {
+  sessionId?: string;
+  toNumber?: string;
+  message?: string;
+}
 
 export const TelephonyPage: React.FC = () => {
-  const { user, consumeCall } = useAuth();
-  const [targetNumber, setTargetNumber] = useState('+917901063698');
-  const [selectedAgent, setSelectedAgent] = useState('agent_1');
-  
-  // Default to user's real Sarvam number!
-  const [selectedCallerId, setSelectedCallerId] = useState('+918064264461');
+  const { agents } = useAgents();
+  const [numbers, setNumbers] = useState<PhoneNumber[]>([]);
+  const [numbersLoading, setNumbersLoading] = useState(true);
+  const [numbersError, setNumbersError] = useState<string | null>(null);
+
+  const [targetNumber, setTargetNumber] = useState('');
+  const [callerId, setCallerId] = useState('');
+  const [agentId, setAgentId] = useState(agents[0]?.id ?? '');
   const [customerName, setCustomerName] = useState('');
-  const [callStatus, setCallStatus] = useState<string | null>(null);
-  const [lastDispatchedId, setLastDispatchedId] = useState<string | null>(null);
-  const [isDialing, setIsDialing] = useState(false);
-  const [isBuyModalOpen, setIsBuyModalOpen] = useState(false);
 
-  // Buy Number Modal Form State
-  const [telephonyProvider, setTelephonyProvider] = useState<'sarvam' | 'byot'>('sarvam');
-  const [accountType, setAccountType] = useState<'individual' | 'corporate'>('corporate');
-  const [selectedPrefix, setSelectedPrefix] = useState('080');
+  useEffect(() => {
+    let cancelled = false;
+    setNumbersLoading(true);
+    api
+      .get<PhoneNumber[]>('/telephony/numbers')
+      .then((resp) => {
+        if (cancelled) return;
+        setNumbers(resp.data);
+        setCallerId((prev) => prev || resp.data[0]?.number || '');
+        setNumbersError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) setNumbersError(apiErrorMessage(err, 'Could not load phone numbers.'));
+      })
+      .finally(() => {
+        if (!cancelled) setNumbersLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const [phoneNumbers, setPhoneNumbers] = useState([
-    { 
-      number: '+918064264461', 
-      type: 'Sarvam Native (Vobiz Telecom - Bangalore)', 
-      assignedAgent: 'Loan Recovery & EMI Collector (Hindi)', 
-      status: 'Active & Verified', 
-      provider: 'Sarvam Vobiz',
-      inboundCount: 38,
-      isPrimary: true
-    },
-    { 
-      number: '+91 80 4728 1190', 
-      type: 'Sarvam Native DID (Bangalore)', 
-      assignedAgent: 'COD Order Address Verification (Hinglish)', 
-      status: 'Active', 
-      provider: 'Sarvam Vobiz',
-      inboundCount: 142,
-      isPrimary: false
-    },
-    { 
-      number: '+91 22 6902 4410', 
-      type: 'BYOT Connection (Exotel SIP Trunk - Mumbai)', 
-      assignedAgent: 'Tamil Real-Estate Lead Qualifier (Tamil)', 
-      status: 'Active', 
-      provider: 'Exotel BYOT',
-      inboundCount: 88,
-      isPrimary: false
-    }
-  ]);
+  useEffect(() => {
+    if (!agentId && agents[0]) setAgentId(agents[0].id);
+  }, [agents, agentId]);
 
-  const handleDispatchCall = async (e: React.FormEvent) => {
+  const [callState, setCallState] = useState<CallState>('idle');
+  const [callError, setCallError] = useState<string | null>(null);
+  const [dispatch, setDispatch] = useState<DispatchResult | null>(null);
+
+  const [addOpen, setAddOpen] = useState(false);
+  const [connectionMethod, setConnectionMethod] = useState<'sarvam' | 'byot'>('sarvam');
+  const [kycType, setKycType] = useState<'corporate' | 'individual'>('corporate');
+  const [region, setRegion] = useState('080');
+  const [byotProvider, setByotProvider] = useState('Exotel');
+  const [byotNumber, setByotNumber] = useState('');
+  const [sipDomain, setSipDomain] = useState('');
+  const [releaseTarget, setReleaseTarget] = useState<PhoneNumber | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const selectedAgent = agents.find((a) => a.id === agentId);
+
+  const handleDispatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!targetNumber) return;
-
-    if (!consumeCall(1)) {
-      alert('Plan call quota exceeded! Please upgrade your plan in Plans & Billing.');
+    const digits = targetNumber.replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 13) {
+      setCallState('error');
+      setCallError('Enter a valid phone number with at least 10 digits (e.g. +91 98765 43210).');
       return;
     }
-
-    setIsDialing(true);
-    setCallStatus(`Initiating SIP handshake with Sarvam Gateway via ${selectedCallerId}...`);
-
+    if (callState === 'dialing') return;
+    setCallState('dialing');
+    setCallError(null);
+    setDispatch(null);
     try {
       const resp = await api.post('/telephony/outbound-call', {
-        to_number: targetNumber,
-        from_number: selectedCallerId,
-        agent_id: selectedAgent,
-        agent_name: selectedAgent === 'agent_1' ? 'Loan Recovery (Hindi)' : 'COD Verification (Hinglish)',
-        customer_name: customerName,
-        language_code: selectedAgent === 'agent_3' ? 'ta-IN' : 'hi-IN'
+        to_number: targetNumber.trim(),
+        from_number: callerId.replace(/\s/g, ''),
+        agent_id: agentId,
+        agent_name: selectedAgent?.name,
+        language_code: selectedAgent?.language,
+        customer_name: customerName.trim() || undefined,
       });
-
-      const data = resp.data;
-      setIsDialing(false);
-      setLastDispatchedId(data.session_id);
-      setCallStatus(`✅ Call Dispatched! Phone is ringing at ${data.to_number}. Attempt ID: ${data.session_id}`);
-
-      // Play the agent's live synthesized Sarvam greeting!
-      if (data.audio_base64) {
-        try {
-          const audio = new Audio(`data:audio/wav;base64,${data.audio_base64}`);
-          audio.play().catch(e => console.log('Audio autoplay prevented:', e));
-        } catch (e) {
-          console.error(e);
-        }
-      }
-    } catch (err: any) {
-      setIsDialing(false);
-      const errMsg = err.response?.data?.detail || err.message;
-      setCallStatus(`⚠️ Sarvam Dispatch: ${errMsg}`);
+      setDispatch({
+        sessionId: resp.data?.session_id,
+        toNumber: resp.data?.to_number,
+        message: resp.data?.message,
+      });
+      setCallState('dispatched');
+    } catch (err) {
+      const detail = (err as { response?: { data?: { detail?: unknown } } }).response?.data?.detail;
+      const message =
+        typeof detail === 'string'
+          ? detail
+          : detail && typeof detail === 'object'
+            ? String(
+                (detail as { message?: string; error?: string }).message ||
+                  (detail as { error?: string }).error ||
+                  'The call could not be dispatched.',
+              )
+            : (err as Error).message;
+      setCallError(message);
+      setCallState('error');
     }
   };
 
-  const handleBuyNumber = (e: React.FormEvent) => {
-    e.preventDefault();
-    const newNum = `+91 80 64${Math.floor(1000 + Math.random() * 9000)}`;
-    setPhoneNumbers([
-      ...phoneNumbers,
-      {
-        number: newNum,
-        type: telephonyProvider === 'sarvam' ? 'Sarvam Native DID (Vobiz)' : 'BYOT SIP Connection',
-        assignedAgent: 'Loan Recovery & EMI Collector (Hindi)',
-        status: 'Active & Verified',
-        provider: telephonyProvider === 'sarvam' ? 'Sarvam Vobiz' : 'Custom Provider',
-        inboundCount: 0,
-        isPrimary: false
-      }
-    ]);
-    setIsBuyModalOpen(false);
+  const copyNumber = (num: string) => {
+    navigator.clipboard?.writeText(num);
+    setCopied(num);
+    setTimeout(() => setCopied(null), 1500);
   };
 
+  const addConnection = (e: React.FormEvent) => {
+    e.preventDefault();
+    const id = 'pn_' + Math.random().toString(36).slice(2, 8);
+    const entry: PhoneNumber =
+      connectionMethod === 'sarvam'
+        ? {
+            id,
+            number: '',
+            provider: 'Sarvam Vobiz',
+            connectionType: `Sarvam Native DID · ${kycType === 'corporate' ? 'Corporate' : 'Individual'} KYC`,
+            region: region === '080' ? 'Bangalore' : region === '022' ? 'Mumbai' : region === '011' ? 'Delhi NCR' : 'Toll-free',
+            inbound: true,
+            outbound: true,
+            status: 'pending',
+            createdAt: new Date().toISOString(),
+          }
+        : {
+            id,
+            number: byotNumber,
+            provider: byotProvider,
+            connectionType: `BYOT · SIP${sipDomain ? ` · ${sipDomain}` : ''}`,
+            region: 'Custom',
+            inbound: true,
+            outbound: true,
+            status: 'pending',
+            createdAt: new Date().toISOString(),
+          };
+    setNumbers((prev) => [entry, ...prev]);
+    setAddOpen(false);
+    setByotNumber('');
+    setSipDomain('');
+  };
+
+  const active = numbers.filter((n) => n.status === 'active');
+  const inboundCount = numbers.filter((n) => n.inbound).length;
+  const outboundCount = numbers.filter((n) => n.outbound).length;
+
   return (
-    <div className="space-y-6">
-      
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center space-x-2">
-            <PhoneCall className="w-6 h-6 text-brand-400" />
-            <h1 className="text-2xl font-bold text-white tracking-tight">Telephony & Phone Numbers</h1>
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-              Sarvam Vobiz Connected
-            </span>
-          </div>
-          <p className="text-xs text-slate-400 mt-1">
-            Manage Indian virtual phone numbers (+91), assign inbound agent routing, and trigger test calls.
-          </p>
-        </div>
+    <div className="space-y-5">
+      <PageHeader
+        title="Phone numbers & telephony"
+        description="Manage Indian DID numbers and SIP connections, assign inbound agents and run outbound test calls."
+        actions={
+          <Button leftIcon={<Plus className="h-4 w-4" />} onClick={() => setAddOpen(true)}>
+            Add connection
+          </Button>
+        }
+      />
 
-        <button 
-          onClick={() => setIsBuyModalOpen(true)}
-          className="btn-primary-gradient px-4 py-2.5 rounded-xl text-xs font-bold text-white shadow-glow-sm flex items-center space-x-2 self-start sm:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Rent Number / Add Connection</span>
-        </button>
-      </div>
-
-      {/* Verified Carrier Banner */}
-      <div className="p-4 rounded-2xl glass-card border border-emerald-500/30 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center space-x-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center shrink-0">
-            <FileCheck2 className="w-5 h-5" />
-          </div>
-          <div>
-            <div className="flex items-center space-x-2">
-              <p className="text-sm font-bold text-white">Active Number: <span className="font-mono text-emerald-300">+918064264461</span></p>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                KYC Approved
+      <div className="grid gap-3 sm:grid-cols-3">
+        {[
+          { label: 'Active numbers', value: active.length, icon: Phone, hint: `${numbers.length - active.length} pending` },
+          { label: 'Inbound enabled', value: inboundCount, icon: PhoneIncoming, hint: 'Routed to agents' },
+          { label: 'Outbound enabled', value: outboundCount, icon: PhoneOutgoing, hint: 'Available as caller ID' },
+        ].map((s) => {
+          const Icon = s.icon;
+          return (
+            <div key={s.label} className="flex items-center justify-between rounded-lg border border-line bg-white px-4 py-3">
+              <div>
+                <p className="text-[11px] text-muted">{s.label}</p>
+                <p className="num mt-0.5 text-lg font-semibold text-ink-900">{s.value}</p>
+                <p className="text-[10px] text-ink-400">{s.hint}</p>
+              </div>
+              <span className="flex h-8 w-8 items-center justify-center rounded-md border border-line bg-canvas text-ink-500">
+                <Icon className="h-4 w-4" />
               </span>
             </div>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Carrier: <strong>Sarvam Vobiz Telecom</strong> • TRAI Enterprise CLI Registered • Ready for 2-Way Duplex Calls
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center space-x-2 text-xs">
-          <span className="text-slate-400">Assigned Agent:</span>
-          <span className="text-white font-semibold px-2.5 py-1 rounded-lg bg-slate-800 border border-white/5">
-            Loan Recovery (Hindi)
-          </span>
-        </div>
+          );
+        })}
       </div>
 
-      {/* Main Grid: Outbound Dialer + Phone Numbers Table */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        
-        {/* Outbound Single Test Call Card (5 cols) */}
-        <div className="lg:col-span-5 p-6 rounded-3xl glass-card border border-white/10 space-y-5">
-          <div className="flex items-center space-x-2.5 pb-3 border-b border-white/5">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
-              <PhoneForwarded className="w-4 h-4" />
+      <div className="grid gap-5 lg:grid-cols-12">
+        {/* Dialer */}
+        <Card className="lg:col-span-5">
+          <CardHeader>
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-8 w-8 items-center justify-center rounded-md bg-brand-50 text-brand-600">
+                <PhoneForwarded className="h-4 w-4" />
+              </span>
+              <div>
+                <CardTitle>Outbound test call</CardTitle>
+                <CardDescription>Place a real call through the Sarvam gateway.</CardDescription>
+              </div>
             </div>
-            <div>
-              <h3 className="text-sm font-bold text-white">Outbound Test Call Simulator</h3>
-              <p className="text-xs text-slate-400">Test how the voice agent converses on a real phone call</p>
-            </div>
-          </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <form onSubmit={handleDispatch} className="space-y-4">
+              <Field label="Target mobile number" htmlFor="to-number" required hint="Use your own phone to hear the agent live.">
+                <Input
+                  id="to-number"
+                  type="tel"
+                  placeholder="+91 98765 43210"
+                  value={targetNumber}
+                  onChange={(e) => setTargetNumber(e.target.value)}
+                  className="font-mono"
+                />
+              </Field>
 
-          <form onSubmit={handleDispatchCall} className="space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">Target Mobile Number (+91)</label>
-              <input
-                type="tel"
-                value={targetNumber}
-                onChange={(e) => setTargetNumber(e.target.value)}
-                placeholder="+91 98765 43210"
-                required
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-sm font-mono text-white focus:outline-none focus:border-brand-500"
-              />
-              <p className="text-[10px] text-slate-500 mt-1">Enter your own mobile number to test the conversation live</p>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">Caller ID (Your Sarvam Number)</label>
-              <select
-                value={selectedCallerId}
-                onChange={(e) => setSelectedCallerId(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-brand-500 font-mono"
-              >
-                {phoneNumbers.map(p => (
-                  <option key={p.number} value={p.number}>
-                    {p.number} ({p.provider}) {p.number === '+918064264461' ? '★ Verified' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">Customer Name (Context Injection)</label>
-              <input
-                type="text"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="e.g. Rajesh Kumar"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-brand-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1">Select Voice Agent</label>
-              <select
-                value={selectedAgent}
-                onChange={(e) => setSelectedAgent(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none focus:border-brand-500"
-              >
-                <option value="agent_1">Loan Recovery & EMI Collector (Hindi)</option>
-                <option value="agent_2">COD Order Address Verification (Hinglish)</option>
-                <option value="agent_3">Tamil Real-Estate Lead Qualifier (Tamil)</option>
-              </select>
-            </div>
-
-            <button
-              type="submit"
-              disabled={isDialing}
-              className="w-full btn-primary-gradient py-3.5 rounded-2xl text-xs font-bold text-white shadow-glow flex items-center justify-center space-x-2 disabled:opacity-50"
-            >
-              <PhoneForwarded className="w-4 h-4" />
-              <span>{isDialing ? 'Connecting to Telecom Carrier...' : 'Call Mobile Number Now'}</span>
-            </button>
-          </form>
-
-          {/* Call Status Feedback */}
-          {callStatus && (
-            <div className={`p-4 rounded-2xl text-xs space-y-2.5 ${
-              callStatus.includes('✅') || callStatus.includes('Dispatched')
-                ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/30' 
-                : 'bg-brand-500/10 text-brand-300 border border-brand-500/30'
-            }`}>
-              <div className="flex items-start space-x-2.5">
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                <p className="leading-relaxed font-medium">{callStatus}</p>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Caller ID" htmlFor="caller-id">
+                  <Select id="caller-id" value={callerId} onChange={(e) => setCallerId(e.target.value)} className="font-mono text-xs">
+                    {numbers.filter((n) => n.number).map((n) => (
+                      <option key={n.id} value={n.number}>
+                        {n.number} · {n.provider}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="Voice agent" htmlFor="dial-agent">
+                  <Select id="dial-agent" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
               </div>
 
-              {lastDispatchedId && (
-                <div className="pt-2 border-t border-emerald-500/20 flex items-center justify-between">
-                  <span className="text-[11px] text-emerald-400/80">Monitor live call & recording:</span>
-                  <Link
-                    to="/call-logs"
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-bold border border-emerald-500/40 transition-colors"
-                  >
-                    <span>Open Live Call Logs</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </Link>
-                </div>
-              )}
+              <Field label="Customer name" htmlFor="customer-name" hint="Sent only when the agent defines a customer_name variable.">
+                <Input
+                  id="customer-name"
+                  placeholder="Rajesh Kumar"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                />
+              </Field>
+
+              <Button type="submit" className="w-full" size="lg" disabled={callState === 'dialing' || !targetNumber.trim()} leftIcon={callState === 'dialing' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Phone className="h-4 w-4" />}>
+                {callState === 'dialing' ? 'Connecting to carrier…' : 'Call number now'}
+              </Button>
+            </form>
+
+            {/* status timeline */}
+            <div className="rounded-lg border border-line bg-canvas/50 p-3">
+              <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-ink-400">Dispatch status</p>
+              <ol className="space-y-1.5 text-[11px]">
+                {[
+                  { label: 'Request prepared', done: callState !== 'idle', active: false },
+                  { label: 'Carrier handshake', done: callState === 'dispatched', active: callState === 'dialing' },
+                  { label: 'Call dispatched', done: callState === 'dispatched', active: false },
+                ].map((s) => (
+                  <li key={s.label} className="flex items-center gap-2">
+                    {s.done ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : s.active ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-brand-500" />
+                    ) : (
+                      <span className="h-3.5 w-3.5 rounded-full border border-ink-200" />
+                    )}
+                    <span className={s.done ? 'text-ink-700' : s.active ? 'font-medium text-ink-900' : 'text-ink-400'}>{s.label}</span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+
+            {callState === 'dispatched' && dispatch && (
+              <div className="rounded-lg border border-emerald-100 bg-emerald-50 p-3 text-[11.5px] text-emerald-800">
+                <p className="flex items-center gap-1.5 font-medium">
+                  <CheckCircle2 className="h-3.5 w-3.5" /> Call dispatched to {dispatch.toNumber || targetNumber}
+                </p>
+                {dispatch.sessionId && <p className="mt-1 font-mono text-[10px] text-emerald-600">Attempt ID: {dispatch.sessionId}</p>}
+                <Link to="/call-logs" className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 hover:text-emerald-800">
+                  Monitor in call history <ArrowRight className="h-3 w-3" />
+                </Link>
+              </div>
+            )}
+
+            {callState === 'error' && callError && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-100 bg-red-50 p-3 text-[11.5px] leading-relaxed text-red-700">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{callError}</span>
+              </div>
+            )}
+
+            <p className="flex items-start gap-1.5 text-[10px] leading-relaxed text-ink-400">
+              <ShieldCheck className="mt-0.5 h-3 w-3 shrink-0" />
+              Calls are placed server-side with your Sarvam credentials. The API key never reaches the browser.
+            </p>
+          </CardContent>
+        </Card>
+
+        {/* Numbers */}
+        <Card className="min-w-0 lg:col-span-7">
+          <CardHeader>
+            <div>
+              <CardTitle>Phone connections</CardTitle>
+              <CardDescription>Inbound routing and caller ID pool for this workspace.</CardDescription>
+            </div>
+            <Badge variant="outline">{numbers.length} lines</Badge>
+          </CardHeader>
+          {numbersError && (
+            <div className="mx-5 mt-3 flex items-center gap-2 rounded-md border border-amber-100 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+              <AlertCircle className="h-3 w-3 shrink-0" /> {numbersError}
             </div>
           )}
-        </div>
-
-        {/* Virtual Numbers Table (7 cols) */}
-        <div className="lg:col-span-7 p-6 rounded-3xl glass-card border border-white/10 space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-white/5">
-            <div>
-              <h3 className="text-sm font-bold text-white">Configured Phone Connections</h3>
-              <p className="text-xs text-slate-400">Inbound agent routing and caller ID pool</p>
+          {numbersLoading && (
+            <div className="flex items-center gap-2 px-5 py-3 text-[11px] text-muted">
+              <Loader2 className="h-3 w-3 animate-spin" /> Loading phone connections…
             </div>
-            <span className="text-xs font-mono text-brand-300 bg-brand-500/20 px-2 py-0.5 rounded-md border border-brand-500/30">
-              {phoneNumbers.length} Active Lines
-            </span>
-          </div>
-
-          <div className="space-y-3">
-            {phoneNumbers.map((phone) => (
-              <div 
-                key={phone.number}
-                className={`p-4 rounded-2xl transition-all border ${
-                  phone.number === '+918064264461' 
-                    ? 'bg-brand-950/30 border-brand-500/40' 
-                    : 'bg-slate-900/60 border-white/5 hover:border-white/20'
-                } flex flex-col sm:flex-row sm:items-center justify-between gap-3`}
-              >
-                <div>
-                  <div className="flex items-center space-x-2">
-                    <span className="text-sm font-mono font-bold text-white">{phone.number}</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                      {phone.status}
-                    </span>
-                    {phone.number === '+918064264461' && (
-                      <span className="text-[10px] px-2 py-0.5 rounded-full badge-gradient text-white font-bold">
-                        Primary Sarvam Number
-                      </span>
+          )}
+          <DataTable<PhoneNumber>
+            rows={numbers}
+            rowKey={(n) => n.id}
+            empty={<p className="px-5 py-10 text-center text-xs text-muted">No phone numbers yet. Add a connection to get started.</p>}
+            columns={[
+              {
+                key: 'number',
+                header: 'Number',
+                render: (n) => (
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0">
+                      <p className="font-mono text-[12px] font-medium text-ink-900">{n.number || 'Awaiting allocation'}</p>
+                      <p className="text-[10px] text-muted">{n.connectionType}</p>
+                    </div>
+                    {n.number && (
+                      <button onClick={() => copyNumber(n.number)} className="text-ink-300 hover:text-ink-600" title="Copy number">
+                        {copied === n.number ? <CheckCircle2 className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      </button>
                     )}
                   </div>
-                  <p className="text-xs text-slate-400 mt-1">{phone.type}</p>
-                  <p className="text-xs text-brand-300 mt-1 flex items-center space-x-1">
-                    <Bot className="w-3.5 h-3.5 text-brand-400" />
-                    <span>Inbound Agent: <strong>{phone.assignedAgent}</strong></span>
-                  </p>
-                </div>
+                ),
+              },
+              {
+                key: 'agent',
+                header: 'Inbound agent',
+                render: (n) => {
+                  const agent = agents.find((a) => a.id === n.assignedAgentId);
+                  return agent ? (
+                    <span className="text-[11px] text-ink-600">{agent.name}</span>
+                  ) : (
+                    <span className="text-[11px] text-ink-300">Unassigned</span>
+                  );
+                },
+              },
+              {
+                key: 'routing',
+                header: 'Routing',
+                render: (n) => (
+                  <div className="flex gap-1">
+                    {n.inbound && <Badge variant="outline" className="px-1.5">In</Badge>}
+                    {n.outbound && <Badge variant="outline" className="px-1.5">Out</Badge>}
+                  </div>
+                ),
+              },
+              {
+                key: 'status',
+                header: 'Status',
+                render: (n) => <PhoneStatusBadge status={n.status} />,
+              },
+              {
+                key: 'actions',
+                header: '',
+                headerClassName: 'text-right',
+                className: 'text-right',
+                render: (n) => (
+                  <Dropdown
+                    width="w-44"
+                    trigger={
+                      <button className="rounded-md p-1.5 text-ink-400 hover:bg-ink-50 hover:text-ink-700" aria-label="Number actions">
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+                    }
+                  >
+                    {(close) => (
+                      <>
+                        {n.number && (
+                          <DropdownItem icon={<Copy className="h-4 w-4" />} onClick={() => { copyNumber(n.number); close(); }}>
+                            Copy number
+                          </DropdownItem>
+                        )}
+                        <DropdownItem icon={<Radio className="h-4 w-4" />} onClick={close}>
+                          Edit routing
+                        </DropdownItem>
+                        <DropdownSeparator />
+                        <DropdownItem danger icon={<Trash2 className="h-4 w-4" />} onClick={() => { setReleaseTarget(n); close(); }}>
+                          Release number
+                        </DropdownItem>
+                      </>
+                    )}
+                  </Dropdown>
+                ),
+              },
+            ]}
+          />
 
-                <div className="text-left sm:text-right shrink-0">
-                  <span className="text-[10px] text-slate-400 block">Total Calls:</span>
-                  <p className="text-sm font-mono font-bold text-white">{phone.inboundCount}</p>
-                </div>
+          <CardContent className="space-y-3 border-t border-line">
+            <div className="flex items-start gap-2.5 rounded-lg border border-line bg-canvas/60 p-3">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" />
+              <div className="text-[11px] leading-relaxed text-muted">
+                <p className="font-medium text-ink-700">How inbound testing works</p>
+                <p className="mt-0.5">
+                  Dial an active number from your phone. The carrier connects over SIP and the assigned agent answers
+                  with its welcome message. Numbers marked <em>pending</em> are not live until carrier KYC completes.
+                </p>
               </div>
-            ))}
-          </div>
-
-          {/* Inbound Call Instructions Guide */}
-          <div className="p-4 rounded-2xl bg-slate-950/60 border border-white/5 space-y-2 text-xs">
-            <h4 className="font-bold text-white flex items-center space-x-2">
-              <Sparkles className="w-3.5 h-3.5 text-brand-400" />
-              <span>How Inbound Testing Works on Sarvam:</span>
-            </h4>
-            <ol className="list-decimal list-inside space-y-1 text-slate-300 text-[11px] leading-relaxed">
-              <li>Dial <strong>+918064264461</strong> directly from your physical smartphone.</li>
-              <li>The Sarvam telecom gateway handles the SIP trunk connection in &lt;180ms.</li>
-              <li>The mapped agent answers with the Hindi greeting and engages in conversational dialogue.</li>
-            </ol>
-          </div>
-        </div>
-
+            </div>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* Modal: Rent / Buy Number (Sarvam Vobiz or BYOT) */}
-      {isBuyModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in">
-          <div className="glass-panel w-full max-w-lg rounded-3xl border border-white/10 p-6 shadow-2xl space-y-5">
-            
-            <div className="flex items-center justify-between pb-3 border-b border-white/10">
-              <div>
-                <h3 className="text-base font-bold text-white">Add Telephony Connection</h3>
-                <p className="text-xs text-slate-400">Rent a native Sarvam Vobiz number or bring your own carrier</p>
-              </div>
-              <button onClick={() => setIsBuyModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
-            </div>
-
-            <form onSubmit={handleBuyNumber} className="space-y-4">
-              
-              {/* Option Selector */}
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">Connection Method</label>
-                <div className="grid grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setTelephonyProvider('sarvam')}
-                    className={`p-3 rounded-xl border text-left transition-all ${
-                      telephonyProvider === 'sarvam' 
-                        ? 'bg-brand-600/30 border-brand-500 text-white shadow-glow-sm' 
-                        : 'bg-slate-900 border-white/10 text-slate-400'
-                    }`}
-                  >
-                    <p className="text-xs font-bold text-white">Rent from Sarvam</p>
-                    <p className="text-[10px] text-slate-400 mt-0.5">Vobiz carrier • Instant KYC</p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setTelephonyProvider('byot')}
-                    className={`p-3 rounded-xl border text-left transition-all ${
-                      telephonyProvider === 'byot' 
-                        ? 'bg-brand-600/30 border-brand-500 text-white shadow-glow-sm' 
-                        : 'bg-slate-900 border-white/10 text-slate-400'
-                    }`}
-                  >
-                    <p className="text-xs font-bold text-white">Bring Your Own (BYOT)</p>
-                    <p className="text-[10px] text-slate-400 mt-0.5">Exotel, Twilio, Plivo, Smartflo</p>
-                  </button>
-                </div>
-              </div>
-
-              {telephonyProvider === 'sarvam' ? (
-                <>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">Account KYC Type</label>
-                    <div className="grid grid-cols-2 gap-2">
-                      {['corporate', 'individual'].map((type) => (
-                        <button
-                          key={type}
-                          type="button"
-                          onClick={() => setAccountType(type as any)}
-                          className={`py-2 px-3 rounded-xl border text-xs capitalize ${
-                            accountType === type 
-                              ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300 font-bold' 
-                              : 'bg-slate-900 border-white/10 text-slate-400'
-                          }`}
-                        >
-                          {type} Verification
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">Select Region & STD Prefix</label>
-                    <select
-                      value={selectedPrefix}
-                      onChange={(e) => setSelectedPrefix(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none"
-                    >
-                      <option value="080">Bangalore (080) - +91 80 64XX XXXX</option>
-                      <option value="022">Mumbai (022) - +91 22 69XX XXXX</option>
-                      <option value="011">Delhi NCR (011) - +91 11 40XX XXXX</option>
-                      <option value="1800">Toll-Free India (1800 XXX XXXX)</option>
-                    </select>
-                  </div>
-                </>
-              ) : (
-                <div className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">BYOT Provider</label>
-                    <select className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none">
-                      <option>Exotel Telephony (India)</option>
-                      <option>Tata Smartflo (India)</option>
-                      <option>Twilio SIP Trunking</option>
-                      <option>Plivo Voice API</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">Account SID / API Key</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. exo_acc_9831928"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-white/10 text-xs text-white focus:outline-none"
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="flex justify-end space-x-2 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setIsBuyModalOpen(false)}
-                  className="px-4 py-2 rounded-xl border border-white/10 text-xs text-slate-300 hover:bg-white/5"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary-gradient px-5 py-2 rounded-xl text-xs font-bold text-white shadow-glow-sm"
-                >
-                  {telephonyProvider === 'sarvam' ? 'Purchase & Allocate Number' : 'Connect SIP Provider'}
-                </button>
-              </div>
-
-            </form>
+      {/* Add connection modal */}
+      <Modal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        title="Add telephony connection"
+        description="Rent a managed Sarvam number or connect your own carrier over SIP."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setAddOpen(false)}>Cancel</Button>
+            <Button onClick={addConnection} leftIcon={<Plus className="h-3.5 w-3.5" />}>
+              {connectionMethod === 'sarvam' ? 'Request number' : 'Connect SIP'}
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={addConnection} className="space-y-4">
+          <div className="grid gap-2.5 sm:grid-cols-2">
+            <RadioCard
+              selected={connectionMethod === 'sarvam'}
+              onClick={() => setConnectionMethod('sarvam')}
+              title="Sarvam managed"
+              description="Vobiz carrier · instant KYC review"
+              icon={<Phone className="h-4 w-4" />}
+            />
+            <RadioCard
+              selected={connectionMethod === 'byot'}
+              onClick={() => setConnectionMethod('byot')}
+              title="Bring your own"
+              description="SIP trunk from any carrier"
+              icon={<Server className="h-4 w-4" />}
+            />
           </div>
-        </div>
-      )}
 
+          {connectionMethod === 'sarvam' ? (
+            <>
+              <Field label="KYC type">
+                <div className="grid grid-cols-2 gap-2">
+                  {(['corporate', 'individual'] as const).map((type) => (
+                    <button
+                      key={type}
+                      type="button"
+                      onClick={() => setKycType(type)}
+                      className={`rounded-md border px-3 py-2 text-[11.5px] font-medium capitalize ${
+                        kycType === type ? 'border-brand-500 bg-brand-50 text-brand-700' : 'border-line text-ink-600 hover:bg-ink-50'
+                      }`}
+                    >
+                      {type}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+              <Field label="Region & prefix">
+                <Select value={region} onChange={(e) => setRegion(e.target.value)}>
+                  <option value="080">Bangalore (080)</option>
+                  <option value="022">Mumbai (022)</option>
+                  <option value="011">Delhi NCR (011)</option>
+                  <option value="1800">Toll-free (1800)</option>
+                </Select>
+              </Field>
+              <div className="flex items-start gap-2 rounded-md border border-line bg-canvas/60 p-3 text-[10.5px] leading-relaxed text-muted">
+                <FileCheck2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" />
+                Number allocation completes after carrier KYC. You can assign an agent and routing before the number
+                goes live.
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Provider">
+                  <Select value={byotProvider} onChange={(e) => setByotProvider(e.target.value)}>
+                    {['Exotel', 'Plivo', 'Twilio', 'Tata Smartflo', 'Other'].map((p) => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </Select>
+                </Field>
+                <Field label="Phone number" required>
+                  <Input
+                    value={byotNumber}
+                    onChange={(e) => setByotNumber(e.target.value)}
+                    placeholder="+91 80 4123 4567"
+                    className="font-mono"
+                    required
+                  />
+                </Field>
+              </div>
+              <Field label="SIP domain / trunk" hint="e.g. sip.exotel.in – credentials are stored on the backend.">
+                <Input value={sipDomain} onChange={(e) => setSipDomain(e.target.value)} placeholder="sip.yourcarrier.in" />
+              </Field>
+              <div className="flex items-start gap-2 rounded-md border border-line bg-canvas/60 p-3 text-[10.5px] leading-relaxed text-muted">
+                <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-400" />
+                SIP username and secret are configured server-side in Integrations, never in this form.
+              </div>
+            </>
+          )}
+        </form>
+      </Modal>
+
+      {/* Release number */}
+      <Modal
+        open={!!releaseTarget}
+        onClose={() => setReleaseTarget(null)}
+        title="Release phone number"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setReleaseTarget(null)}>Cancel</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                if (releaseTarget) setNumbers((prev) => prev.filter((n) => n.id !== releaseTarget.id));
+                setReleaseTarget(null);
+              }}
+            >
+              Release number
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-600">
+          Release <strong className="font-mono text-ink-900">{releaseTarget?.number || 'this pending connection'}</strong>?
+          Inbound calls to this number will stop immediately.
+        </p>
+      </Modal>
     </div>
   );
 };

@@ -1,429 +1,259 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { 
-  Bot, 
-  Plus, 
-  Sparkles, 
-  PhoneCall, 
-  Edit3, 
-  Trash2, 
-  Copy, 
-  Check, 
-  Sliders, 
-  Volume2, 
-  Globe2, 
-  Languages,
-  BookOpen,
-  X
+import React, { useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import {
+  Bot,
+  Copy,
+  MoreHorizontal,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  Search,
+  Sparkles,
+  Trash2,
 } from 'lucide-react';
-
-interface Agent {
-  id: string;
-  name: string;
-  language: string;
-  voice: string;
-  gender: string;
-  prompt: string;
-  greeting: string;
-  speed: number;
-  temperature: number;
-  totalCalls: number;
-  status: 'active' | 'draft';
-}
-
-const initialAgents: Agent[] = [
-  {
-    id: 'agent_1',
-    name: 'Loan Recovery & EMI Collector',
-    language: 'Hindi (हिंदी)',
-    voice: 'Aravind (Conversational)',
-    gender: 'Male',
-    prompt: 'You are an empathetic yet firm banking executive recovering pending credit card or personal loan EMI. Confirm identity first, inform about overdue amount, and provide UPI payment link options.',
-    greeting: 'नमस्ते! मैं एचडीएफसी बैंक रिकवरी टीम से बात कर रहा हूँ। क्या मेरी बात श्री राजेश जी से हो रही है?',
-    speed: 1.0,
-    temperature: 0.3,
-    totalCalls: 124,
-    status: 'active'
-  },
-  {
-    id: 'agent_2',
-    name: 'COD Order Address Verification',
-    language: 'Hinglish (Hindi + Eng)',
-    voice: 'Priya (Professional)',
-    gender: 'Female',
-    prompt: 'Verify customer Cash-on-Delivery order details. Confirm delivery address, landmark, and availability between 2 PM to 6 PM. If cancelled, ask politely for the reason.',
-    greeting: 'Hello! Main Myntra logistics team se bol rahi hoon. Aapka order address confirm karne ke liye call kiya hai.',
-    speed: 1.05,
-    temperature: 0.4,
-    totalCalls: 89,
-    status: 'active'
-  },
-  {
-    id: 'agent_3',
-    name: 'Tamil Real-Estate Lead Qualifier',
-    language: 'Tamil (தமிழ்)',
-    voice: 'Murugan (Friendly)',
-    gender: 'Male',
-    prompt: 'Qualify prospective buyers for luxury 2BHK and 3BHK flats in OMR Chennai. Inquire about their budget (60L - 1.5Cr) and preferred possession date.',
-    greeting: 'வணக்கம்! சென்னை OMR புதிய வில்லா புராஜெக்ட் பற்றி விசாரிக்க ஆசைப்பட்டீர்களா?',
-    speed: 1.0,
-    temperature: 0.5,
-    totalCalls: 45,
-    status: 'active'
-  }
-];
+import { useAgents } from '../context/AgentsContext';
+import { PageHeader } from '../components/ui/PageHeader';
+import { Button } from '../components/ui/Button';
+import { Badge } from '../components/ui/Badge';
+import { Input, Select } from '../components/ui/Form';
+import { Tabs } from '../components/ui/Tabs';
+import { AgentStatusBadge } from '../components/ui/StatusBadge';
+import { EmptyState } from '../components/ui/EmptyState';
+import { Modal } from '../components/ui/Modal';
+import { Dropdown, DropdownItem, DropdownSeparator } from '../components/ui/Dropdown';
+import { LANGUAGES, languageName } from '../lib/constants';
+import { formatDuration, relativeTime } from '../lib/utils';
+import type { Agent } from '../lib/types';
 
 export const AgentsPage: React.FC = () => {
-  const [agents, setAgents] = useState<Agent[]>(initialAgents);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [editingAgent, setEditingAgent] = useState<Agent | null>(null);
+  const { agents, deleteAgent, duplicateAgent, setStatus } = useAgents();
   const navigate = useNavigate();
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [language, setLanguage] = useState('all');
+  const [pendingDelete, setPendingDelete] = useState<Agent | null>(null);
 
-  // Form state
-  const [name, setName] = useState('');
-  const [language, setLanguage] = useState('Hindi (हिंदी)');
-  const [voice, setVoice] = useState('Aravind (Conversational)');
-  const [prompt, setPrompt] = useState('');
-  const [greeting, setGreeting] = useState('');
-  const [speed, setSpeed] = useState(1.0);
-  const [temperature, setTemperature] = useState(0.4);
+  const counts = useMemo(
+    () => ({
+      all: agents.length,
+      active: agents.filter((a) => a.status === 'active').length,
+      draft: agents.filter((a) => a.status === 'draft').length,
+      paused: agents.filter((a) => a.status === 'paused').length,
+      failed: agents.filter((a) => a.status === 'failed').length,
+    }),
+    [agents],
+  );
 
-  const openCreateModal = () => {
-    setEditingAgent(null);
-    setName('');
-    setLanguage('Hindi (हिंदी)');
-    setVoice('Aravind (Conversational)');
-    setPrompt('You are a polite AI voice assistant representing our enterprise. Speak naturally and assist customers.');
-    setGreeting('नमस्ते! मैं आपकी किस प्रकार सहायता कर सकता हूँ?');
-    setSpeed(1.0);
-    setTemperature(0.4);
-    setIsModalOpen(true);
-  };
-
-  const openEditModal = (agent: Agent) => {
-    setEditingAgent(agent);
-    setName(agent.name);
-    setLanguage(agent.language);
-    setVoice(agent.voice);
-    setPrompt(agent.prompt);
-    setGreeting(agent.greeting);
-    setSpeed(agent.speed);
-    setTemperature(agent.temperature);
-    setIsModalOpen(true);
-  };
-
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (editingAgent) {
-      setAgents(agents.map(a => a.id === editingAgent.id ? {
-        ...a,
-        name,
-        language,
-        voice,
-        prompt,
-        greeting,
-        speed,
-        temperature
-      } : a));
-    } else {
-      const newAgent: Agent = {
-        id: 'agent_' + Date.now(),
-        name,
-        language,
-        voice,
-        gender: voice.includes('Priya') || voice.includes('Sneha') ? 'Female' : 'Male',
-        prompt,
-        greeting,
-        speed,
-        temperature,
-        totalCalls: 0,
-        status: 'active'
-      };
-      setAgents([newAgent, ...agents]);
-    }
-    setIsModalOpen(false);
-  };
-
-  const handleDelete = (id: string) => {
-    setAgents(agents.filter(a => a.id !== id));
-  };
-
-  const handleDuplicate = (agent: Agent) => {
-    const copy: Agent = {
-      ...agent,
-      id: 'agent_' + Date.now(),
-      name: `${agent.name} (Copy)`,
-      totalCalls: 0
-    };
-    setAgents([copy, ...agents]);
-  };
-
-  const languagesList = [
-    'Hindi (हिंदी)',
-    'Hinglish (Hindi + Eng)',
-    'Indian English',
-    'Tamil (தமிழ்)',
-    'Telugu (తెలుగు)',
-    'Kannada (ಕನ್ನಡ)',
-    'Bengali (বাংলা)',
-    'Gujarati (ગુજરાતી)',
-    'Marathi (मराठी)',
-    'Malayalam (മലയാളം)'
-  ];
-
-  const voicesList = [
-    'Aravind (Conversational Male)',
-    'Priya (Warm Executive Female)',
-    'Amartya (Authoritative Male)',
-    'Sneha (Friendly Support Female)',
-    'Murugan (Deep Native Male)',
-    'Rishi (Energetic Youth Male)'
-  ];
+  const filtered = useMemo(
+    () =>
+      agents.filter((a) => {
+        const matchesQuery =
+          !query ||
+          a.name.toLowerCase().includes(query.toLowerCase()) ||
+          a.description.toLowerCase().includes(query.toLowerCase());
+        const matchesStatus = statusFilter === 'all' || a.status === statusFilter;
+        const matchesLanguage = language === 'all' || a.language === language;
+        return matchesQuery && matchesStatus && matchesLanguage;
+      }),
+    [agents, query, statusFilter, language],
+  );
 
   return (
-    <div className="space-y-6">
-      
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-white tracking-tight flex items-center space-x-2">
-            <Bot className="w-6 h-6 text-brand-400" />
-            <span>Voice Agents Studio</span>
-          </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Build and calibrate autonomous voice personalities powered by Sarvam Indic foundation models.
-          </p>
+    <div className="space-y-5">
+      <PageHeader
+        title="Voice agents"
+        description="Design, configure and deploy conversational agents. Each agent bundles a prompt, a Sarvam model stack, knowledge and telephony."
+        actions={
+          <Link to="/agents/new">
+            <Button leftIcon={<Plus className="h-4 w-4" />}>Create agent</Button>
+          </Link>
+        }
+      />
+
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <Tabs
+          variant="pill"
+          value={status}
+          onChange={setStatusFilter}
+          items={[
+            { id: 'all', label: 'All', count: counts.all },
+            { id: 'active', label: 'Active', count: counts.active },
+            { id: 'draft', label: 'Draft', count: counts.draft },
+            { id: 'paused', label: 'Paused', count: counts.paused },
+            { id: 'failed', label: 'Failed', count: counts.failed },
+          ]}
+        />
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-400" />
+            <Input
+              placeholder="Search agents…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="h-9 w-full pl-8 text-xs sm:w-56"
+            />
+          </div>
+          <Select value={language} onChange={(e) => setLanguage(e.target.value)} className="h-9 w-full text-xs sm:w-40">
+            <option value="all">All languages</option>
+            {LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.name}
+              </option>
+            ))}
+          </Select>
         </div>
-
-        <button
-          onClick={openCreateModal}
-          className="btn-primary-gradient px-4 py-2.5 rounded-xl text-xs font-bold text-white shadow-glow-sm flex items-center justify-center space-x-2"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Create New Voice Agent</span>
-        </button>
       </div>
 
-      {/* Agents Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-        {agents.map((agent) => (
-          <div 
-            key={agent.id}
-            className="rounded-2xl glass-card border border-white/10 hover:border-brand-500/40 transition-all flex flex-col justify-between p-5 group"
-          >
-            <div>
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-brand-500/20 text-brand-300 border border-brand-500/30">
-                  {agent.language}
-                </span>
-                <span className="text-[11px] text-slate-400 flex items-center space-x-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                  <span>{agent.status}</span>
-                </span>
-              </div>
-
-              <h3 className="text-base font-bold text-white mt-3 group-hover:text-brand-300 transition-colors">
-                {agent.name}
-              </h3>
-
-              <div className="mt-2 flex items-center space-x-2 text-xs text-slate-400">
-                <Volume2 className="w-3.5 h-3.5 text-brand-400" />
-                <span>Voice: <strong>{agent.voice}</strong></span>
-              </div>
-
-              <div className="mt-3 p-2.5 rounded-xl bg-slate-950/60 border border-white/5">
-                <p className="text-[10px] text-slate-400 uppercase font-semibold">Opening Greeting:</p>
-                <p className="text-xs text-slate-300 line-clamp-2 italic mt-0.5">"{agent.greeting}"</p>
-              </div>
-
-              <p className="mt-3 text-xs text-slate-400 line-clamp-2">
-                {agent.prompt}
-              </p>
-            </div>
-
-            <div className="mt-5 pt-4 border-t border-white/5 flex items-center justify-between">
-              <span className="text-[11px] text-slate-400 font-mono">
-                {agent.totalCalls} calls logged
-              </span>
-
-              <div className="flex items-center space-x-1">
-                <button
-                  onClick={() => navigate('/playground')}
-                  className="p-1.5 rounded-lg text-brand-400 hover:text-white hover:bg-brand-500/20 transition-all"
-                  title="Test in Playground"
-                >
-                  <Sparkles className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => openEditModal(agent)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-all"
-                  title="Edit Agent"
-                >
-                  <Edit3 className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => handleDuplicate(agent)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-all"
-                  title="Duplicate Agent"
-                >
-                  <Copy className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => handleDelete(agent.id)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
-                  title="Delete Agent"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Create / Edit Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in">
-          <div className="glass-panel w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-3xl border border-white/10 p-6 shadow-2xl space-y-5">
-            
-            <div className="flex items-center justify-between pb-3 border-b border-white/10">
-              <div className="flex items-center space-x-2.5">
-                <div className="w-8 h-8 rounded-lg bg-brand-500/20 text-brand-400 flex items-center justify-center">
-                  <Bot className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-white">
-                    {editingAgent ? 'Edit Voice Agent' : 'Create New Voice Agent'}
-                  </h3>
-                  <p className="text-xs text-slate-400">Configure prompt persona and Sarvam Indic acoustics</p>
-                </div>
-              </div>
-              <button 
-                onClick={() => setIsModalOpen(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+      {filtered.length === 0 ? (
+        <EmptyState
+          icon={<Bot className="h-5 w-5" />}
+          title={agents.length === 0 ? 'No agents yet' : 'No agents match these filters'}
+          description={
+            agents.length === 0
+              ? 'Create your first voice agent – pick a language, a voice and a prompt, then test it in the playground.'
+              : 'Try a different search term, status or language.'
+          }
+          action={
+            agents.length === 0 ? (
+              <Link to="/agents/new">
+                <Button leftIcon={<Plus className="h-4 w-4" />}>Create agent</Button>
+              </Link>
+            ) : (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setQuery('');
+                  setStatusFilter('all');
+                  setLanguage('all');
+                }}
               >
-                <X className="w-5 h-5" />
-              </button>
+                Clear filters
+              </Button>
+            )
+          }
+        />
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((agent) => (
+            <div
+              key={agent.id}
+              className="group flex flex-col rounded-xl border border-line bg-white p-4 transition-colors hover:border-ink-200"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-line bg-canvas text-ink-500">
+                    <Bot className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <Link
+                      to={`/agents/${agent.id}/edit`}
+                      className="block truncate text-[13.5px] font-semibold text-ink-900 hover:text-brand-700"
+                    >
+                      {agent.name}
+                    </Link>
+                    <p className="text-[10.5px] text-muted">
+                      {languageName(agent.language)} · updated {relativeTime(agent.updatedAt)}
+                    </p>
+                  </div>
+                </div>
+                <AgentStatusBadge status={agent.status} />
+              </div>
+
+              <p className="mt-3 line-clamp-2 min-h-[32px] text-[12px] leading-relaxed text-muted">
+                {agent.description || agent.purpose}
+              </p>
+
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                <Badge variant="outline">{agent.model.voice}</Badge>
+                <Badge variant="outline">{agent.model.llm}</Badge>
+                <Badge variant="outline">{agent.knowledgeBaseIds.length} KB</Badge>
+              </div>
+
+              <div className="mt-4 grid grid-cols-3 gap-2 border-t border-line pt-3 text-center">
+                <div>
+                  <p className="num text-[13px] font-semibold text-ink-900">{agent.totalCalls.toLocaleString('en-IN')}</p>
+                  <p className="text-[9.5px] text-muted">Calls</p>
+                </div>
+                <div>
+                  <p className="num text-[13px] font-semibold text-ink-900">{agent.successRate}%</p>
+                  <p className="text-[9.5px] text-muted">Success</p>
+                </div>
+                <div>
+                  <p className="num text-[13px] font-semibold text-ink-900">{formatDuration(agent.avgDuration)}</p>
+                  <p className="text-[9.5px] text-muted">Avg time</p>
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center justify-between border-t border-line pt-3">
+                <div className="flex items-center gap-1">
+                  <Button variant="ghost" size="sm" leftIcon={<Sparkles className="h-3.5 w-3.5" />} onClick={() => navigate(`/playground?agent=${agent.id}`)}>
+                    Test
+                  </Button>
+                  <Button variant="ghost" size="sm" leftIcon={<Pencil className="h-3.5 w-3.5" />} onClick={() => navigate(`/agents/${agent.id}/edit`)}>
+                    Edit
+                  </Button>
+                </div>
+                <Dropdown
+                  width="w-48"
+                  trigger={
+                    <button className="rounded-md p-1.5 text-ink-400 hover:bg-ink-50 hover:text-ink-700" aria-label="Agent actions">
+                      <MoreHorizontal className="h-4 w-4" />
+                    </button>
+                  }
+                >
+                  {(close) => (
+                    <>
+                      <DropdownItem icon={<Copy className="h-4 w-4" />} onClick={() => { void duplicateAgent(agent.id); close(); }}>
+                        Duplicate
+                      </DropdownItem>
+                      {agent.status === 'active' ? (
+                        <DropdownItem icon={<Pause className="h-4 w-4" />} onClick={() => { void setStatus(agent.id, 'paused'); close(); }}>
+                          Pause agent
+                        </DropdownItem>
+                      ) : (
+                        <DropdownItem icon={<Play className="h-4 w-4" />} onClick={() => { void setStatus(agent.id, 'active'); close(); }}>
+                          Activate agent
+                        </DropdownItem>
+                      )}
+                      <DropdownSeparator />
+                      <DropdownItem danger icon={<Trash2 className="h-4 w-4" />} onClick={() => { setPendingDelete(agent); close(); }}>
+                        Delete
+                      </DropdownItem>
+                    </>
+                  )}
+                </Dropdown>
+              </div>
             </div>
-
-            <form onSubmit={handleSave} className="space-y-4">
-              
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">Agent Name</label>
-                <input
-                  type="text"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="e.g. Inbound Support Assistant"
-                  required
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/80 border border-white/10 focus:border-brand-500 text-sm text-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">Primary Indic Language</label>
-                  <select
-                    value={language}
-                    onChange={(e) => setLanguage(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-900/80 border border-white/10 focus:border-brand-500 text-sm text-white focus:outline-none"
-                  >
-                    {languagesList.map(l => <option key={l} value={l}>{l}</option>)}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1">Sarvam Bulbul Voice</label>
-                  <select
-                    value={voice}
-                    onChange={(e) => setVoice(e.target.value)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-900/80 border border-white/10 focus:border-brand-500 text-sm text-white focus:outline-none"
-                  >
-                    {voicesList.map(v => <option key={v} value={v}>{v}</option>)}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">First Greeting Message</label>
-                <input
-                  type="text"
-                  value={greeting}
-                  onChange={(e) => setGreeting(e.target.value)}
-                  placeholder="Spoken immediately when call connects"
-                  required
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-900/80 border border-white/10 focus:border-brand-500 text-sm text-white focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1">System Prompt & Persona Guidelines</label>
-                <textarea
-                  rows={4}
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder="Detailed instructions for the voice agent..."
-                  required
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900/80 border border-white/10 focus:border-brand-500 text-xs font-mono text-white focus:outline-none"
-                />
-              </div>
-
-              {/* Sliders for Speech Speed and Temperature */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 rounded-xl bg-slate-900/60 border border-white/5">
-                <div>
-                  <div className="flex justify-between text-xs font-semibold text-slate-300 mb-1">
-                    <span>Speech Speed</span>
-                    <span className="font-mono text-brand-300">{speed}x</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.8"
-                    max="1.3"
-                    step="0.05"
-                    value={speed}
-                    onChange={(e) => setSpeed(parseFloat(e.target.value))}
-                    className="w-full accent-indigo-500"
-                  />
-                </div>
-
-                <div>
-                  <div className="flex justify-between text-xs font-semibold text-slate-300 mb-1">
-                    <span>Temperature (Creativity)</span>
-                    <span className="font-mono text-brand-300">{temperature}</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="0.1"
-                    max="1.0"
-                    step="0.05"
-                    value={temperature}
-                    onChange={(e) => setTemperature(parseFloat(e.target.value))}
-                    className="w-full accent-indigo-500"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end space-x-3 pt-3">
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 rounded-xl border border-white/10 text-xs font-semibold text-slate-300 hover:bg-white/5"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn-primary-gradient px-6 py-2 rounded-xl text-xs font-bold text-white shadow-glow-sm"
-                >
-                  {editingAgent ? 'Save Changes' : 'Create Agent'}
-                </button>
-              </div>
-
-            </form>
-          </div>
+          ))}
         </div>
       )}
 
+      <Modal
+        open={!!pendingDelete}
+        onClose={() => setPendingDelete(null)}
+        title="Delete agent"
+        description="This removes the agent configuration from your workspace."
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setPendingDelete(null)}>Cancel</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                if (pendingDelete) void deleteAgent(pendingDelete.id);
+                setPendingDelete(null);
+              }}
+            >
+              Delete agent
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-ink-600">
+          Are you sure you want to delete <strong className="text-ink-900">{pendingDelete?.name}</strong>? Call history
+          remains in the analytics records, but the agent configuration cannot be recovered.
+        </p>
+      </Modal>
     </div>
   );
 };

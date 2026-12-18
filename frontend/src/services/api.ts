@@ -12,7 +12,7 @@ export const api = axios.create({
 
 api.interceptors.request.use(
   (config) => {
-    const token = localStorage.getItem('voice_agents_token');
+    const token = localStorage.getItem('voice_agents_token') ?? sessionStorage.getItem('voice_agents_token');
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
