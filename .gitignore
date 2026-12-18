@@ -5,6 +5,11 @@ __pycache__/
 .pytest_cache/
 .env
 
+# Local dev database and uploaded documents
+backend/vayu_dev.db
+backend/vayu_dev.db-journal
+backend/uploads/
+
 # Node / Frontend
 node_modules/
 dist/

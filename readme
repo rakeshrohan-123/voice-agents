@@ -1,3 +1,67 @@
-# Voice Agents Fresh Repository
+# Vayu Voice.ai
 
-This is a fresh repository for the Voice Agents project. Add your code, documentation, and assets here.
+Enterprise Voice AI platform for Indian languages, built on Sarvam AI speech and language models.
+
+```
+frontend/   React 18 + TypeScript + Vite + Tailwind
+backend/    FastAPI + SQLAlchemy (async) + Postgres
+```
+
+## Running locally
+
+### Backend
+
+```bash
+cd backend
+./start.sh            # sources .env and runs uvicorn on :8000
+```
+
+If Postgres is not reachable, the API falls back to a local SQLite file
+(`backend/vayu_dev.db`) when `DEV_SQLITE_FALLBACK=true`. Set it to `false` in
+production.
+
+Interactive API docs: http://localhost:8000/docs
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev           # http://localhost:5173
+```
+
+Copy `.env.example` to `.env` if needed. Real authentication is the default;
+`VITE_REAL_AUTH=false` gives a local-only preview session.
+
+## Configuration
+
+Backend settings come from `backend/.env`:
+
+| Variable | Purpose |
+| --- | --- |
+| `SECRET_KEY` | JWT signing key – use at least 32 random characters |
+| `SARVAM_API_KEY` | Sarvam Voice Agents / analytics key (`X-API-Key`) |
+| `SARVAM_TTS_KEY` | Sarvam model-API key for STT / LLM / TTS (`api-subscription-key`) |
+| `SARVAM_ORG_ID`, `SARVAM_WORKSPACE_ID`, `SARVAM_DEFAULT_APP_ID` | Voice agent scope |
+| `SARVAM_CONNECTION_ID`, `SARVAM_AGENT_PHONE_NUMBER` | Telephony caller ID / connection |
+| `ADMIN_EMAILS` | Comma-separated emails promoted to platform admin on signup |
+| `DEV_SQLITE_FALLBACK` | Use SQLite when Postgres is unreachable (dev only) |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Payments (checkout hidden until configured) |
+
+`POSTGRES_*` connection settings are also read from the same file.
+
+## What is wired
+
+- Auth: signup, login, JWT sessions, `/auth/me`, role-based admin guard
+- Agents: tenant-scoped CRUD, model stack, instructions, knowledge links, telephony
+- Knowledge bases: create, document upload (PDF/DOCX/TXT/CSV/MD), URL ingestion,
+  chunking, retrieval testing, agent association
+- Playground: Sarvam chat completion with the selected agent's prompt and knowledge,
+  Bulbul speech synthesis, Saaras speech recognition
+- Telephony: Sarvam instant outbound calls with per-agent app id, greeting and
+  language overrides; caller-ID list
+- Call history: Sarvam interactions, transcripts, signed recording proxy with
+  HTTP Range forwarding
+
+Voice-agent prompts themselves live in the Sarvam dashboard app. Vayu passes the
+app id, opening message, language and agent variables per call.
